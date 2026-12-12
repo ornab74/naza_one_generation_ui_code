@@ -1,13 +1,17 @@
-name: Build Naza One Android
+name: QRoadScan Ride for Android
 
 on:
-  push:
-    branches:
-      - release/v7.0.77-gps-only-aab
   workflow_dispatch:
+  push:
+    branches: [feature/qroadscan-ride]
+    paths: ['apps/ride/**']
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: apps/ride
 
 env:
   FLUTTER_VERSION: "3.44.4"
@@ -15,10 +19,14 @@ env:
 
 jobs:
   analyze:
-    name: Analyze and test
+    name: Ride analysis and tests
+    if: github.ref == 'refs/heads/feature/qroadscan-ride'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6.0.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -28,21 +36,21 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - name: Apply GPS-only Dart repair
-        run: ./tool/apply_gps_only_repair.sh
-      - name: Verify GPS-only privacy boundary
-        run: ./tool/verify_gps_only.sh
-      - run: flutter pub get
-      - run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze --no-pub
       - run: flutter test --no-pub
+      - run: bash tool/check-platform.sh
 
   android:
-    name: Android APK and AAB
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    name: Signed Ride APK and Play bundle
+    if: github.ref == 'refs/heads/feature/qroadscan-ride'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs: analyze
     steps:
       - uses: actions/checkout@v6.0.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -53,39 +61,35 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - name: Apply GPS-only Dart repair
-        run: ./tool/apply_gps_only_repair.sh
-      - run: flutter pub get
-      - name: Configure Android release signing
+      - run: flutter pub get --enforce-lockfile
+      - name: Build Android release with the existing upload key
         shell: bash
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NAZA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NAZA_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NAZA_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-            test -n "${!name:-}" || { echo "Missing secret: $name" >&2; exit 1; }
+          umask 077
+          for name in ANDROID_KEYSTORE_B64 NAZA_ANDROID_KEYSTORE_PASSWORD NAZA_ANDROID_KEY_ALIAS NAZA_ANDROID_KEY_PASSWORD; do
+            test -n "${!name:-}" || { echo "Missing signing setting: $name" >&2; exit 1; }
           done
-          keystore_path="$RUNNER_TEMP/naza-one-upload.jks"
-          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$keystore_path"
-          test -s "$keystore_path"
-          {
-            printf 'NAZA_ANDROID_KEYSTORE_PATH=%s\n' "$keystore_path"
-            printf 'NAZA_ANDROID_KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
-            printf 'NAZA_ANDROID_KEY_ALIAS=%s\n' "$ANDROID_KEY_ALIAS"
-            printf 'NAZA_ANDROID_KEY_PASSWORD=%s\n' "$ANDROID_KEY_PASSWORD"
-          } >> "$GITHUB_ENV"
-      - name: Build release APK
-        run: flutter build apk --release --no-pub
-      - name: Build release AAB
-        run: flutter build appbundle --release --no-pub
+          export NAZA_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/ride-upload.jks"
+          trap 'rm -f -- "$NAZA_ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$NAZA_ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_B64
+          test -s "$NAZA_ANDROID_KEYSTORE_PATH"
+          flutter build apk --release --no-pub
+          flutter build appbundle --release --no-pub
+      - name: Check release signatures, package ID and checksums
+        run: bash tool/check-release.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: Naza-One-Android
-          retention-days: 3
+          name: QRoadScan-Ride-Android
+          retention-days: 14
           path: |
-            build/app/outputs/flutter-apk/app-release.apk
-            build/app/outputs/bundle/release/app-release.aab
+            apps/ride/build/app/outputs/flutter-apk/app-release.apk
+            apps/ride/build/app/outputs/bundle/release/app-release.aab
+            apps/ride/build/app/outputs/SHA256SUMS
           if-no-files-found: error
