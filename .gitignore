@@ -1,18 +1,62 @@
-.dart_tool/
-.dartServer
-.flutter-plugins
-.flutter-plugins-dependencies
-.flutter-home/
-.metadata
-.packages
-.pub-cache/
-.tooling/
-build/
-android/.gradle/
-android/local.properties
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
 *.iml
-models/gemma-4-E2B-it.litertlm
-default.profraw
-flutter_*.log
-tools/__pycache__/build_barkpack_release_index.cpython-311.pyc
-tools/__pycache__/convert_bark_to_barkpack.cpython-311.pyc
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Naza Cam signing material
+android/key.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Local environment
+.env
+.env.*
+
+# Dashcam recordings
+*.mp4
+*.mkv
+*.partial

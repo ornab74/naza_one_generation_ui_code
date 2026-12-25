@@ -2,8 +2,8 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/naza_one.iml" filepath="$PROJECT_DIR$/naza_one.iml" />
-      <module fileurl="file://$PROJECT_DIR$/android/naza_one_android.iml" filepath="$PROJECT_DIR$/android/naza_one_android.iml" />
+      <module fileurl="file://$PROJECT_DIR$/naza_cam.iml" filepath="$PROJECT_DIR$/naza_cam.iml" />
+      <module fileurl="file://$PROJECT_DIR$/android/naza_cam_android.iml" filepath="$PROJECT_DIR$/android/naza_cam_android.iml" />
     </modules>
   </component>
 </project>

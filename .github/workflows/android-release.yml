@@ -1,0 +1,144 @@
+name: Naza Cam Android
+
+on:
+  pull_request:
+
+  push:
+    branches:
+      - naza-dashcam
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naza-cam-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.44.4"
+  JAVA_VERSION: "17"
+
+jobs:
+
+  analyze:
+    name: Analyze + Test
+
+    runs-on: ubuntu-24.04
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v6.0.0
+
+      - name: Flutter
+        uses: subosito/flutter-action@44ac965b96f18d999802d4b807e3256d5a3f9fa1
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-pub
+
+      - name: Tests
+        run: flutter test --no-pub
+
+
+  android:
+
+    name: Signed Play Store AAB
+
+    needs:
+      - analyze
+
+    runs-on: ubuntu-24.04
+
+    if: >-
+      ${{
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch'
+      }}
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v6.0.0
+
+      - name: Java
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Flutter
+        uses: subosito/flutter-action@44ac965b96f18d999802d4b807e3256d5a3f9fa1
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Configure Play Store upload signing
+        shell: bash
+
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+        run: |
+          set -Eeuo pipefail
+
+          for name in \
+            ANDROID_KEYSTORE_B64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD
+          do
+
+            if [ -z "${!name:-}" ]; then
+              echo "Missing signing secret: $name" >&2
+              exit 1
+            fi
+
+          done
+
+          KEYSTORE="$RUNNER_TEMP/naza-cam-upload.jks"
+
+          printf '%s' "$ANDROID_KEYSTORE_B64" |
+            base64 --decode > "$KEYSTORE"
+
+          test -s "$KEYSTORE"
+
+          chmod 600 "$KEYSTORE"
+
+          {
+            printf 'NAZA_ANDROID_KEYSTORE_PATH=%s\n' "$KEYSTORE"
+            printf 'NAZA_ANDROID_KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'NAZA_ANDROID_KEY_ALIAS=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'NAZA_ANDROID_KEY_PASSWORD=%s\n' "$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build signed AAB
+        run: flutter build appbundle --release --no-pub
+
+      - name: Verify AAB
+        run: |
+          test -s build/app/outputs/bundle/release/app-release.aab
+
+      - name: Upload AAB
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Naza-Cam-Play-AAB
+          retention-days: 7
+          if-no-files-found: error
+          path: build/app/outputs/bundle/release/app-release.aab

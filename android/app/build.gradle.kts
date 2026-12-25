@@ -1,62 +1,226 @@
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
 val keystoreProperties = Properties()
-val keystorePropertiesFile = rootProject.file("key.properties")
-val hasReleaseSigning = keystorePropertiesFile.exists()
-if (hasReleaseSigning) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+
+val keystorePropertiesFile =
+    rootProject.file("key.properties")
+
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(
+        FileInputStream(
+            keystorePropertiesFile
+        )
+    )
+}
+
+fun requireSigning(
+    source: String,
+    values: Map<String, String?>,
+): Map<String, String> {
+    val missing =
+        values
+            .filterValues {
+                it.isNullOrBlank()
+            }
+            .keys
+
+    if (missing.isNotEmpty()) {
+        throw GradleException(
+            "$source missing ${missing.joinToString(", ")}"
+        )
+    }
+
+    return values.mapValues {
+        checkNotNull(it.value).trim()
+    }
+}
+
+val localSigning =
+    if (
+        keystorePropertiesFile.exists()
+    ) {
+        requireSigning(
+            "key.properties",
+            mapOf(
+                "storeFile" to
+                    keystoreProperties
+                        .getProperty(
+                            "storeFile"
+                        ),
+
+                "storePassword" to
+                    keystoreProperties
+                        .getProperty(
+                            "storePassword"
+                        ),
+
+                "keyAlias" to
+                    keystoreProperties
+                        .getProperty(
+                            "keyAlias"
+                        ),
+
+                "keyPassword" to
+                    keystoreProperties
+                        .getProperty(
+                            "keyPassword"
+                        ),
+            )
+        )
+    } else {
+        null
+    }
+
+val environmentValues =
+    mapOf(
+        "storeFile" to
+            System.getenv(
+                "NAZA_ANDROID_KEYSTORE_PATH"
+            ),
+
+        "storePassword" to
+            System.getenv(
+                "NAZA_ANDROID_KEYSTORE_PASSWORD"
+            ),
+
+        "keyAlias" to
+            System.getenv(
+                "NAZA_ANDROID_KEY_ALIAS"
+            ),
+
+        "keyPassword" to
+            System.getenv(
+                "NAZA_ANDROID_KEY_PASSWORD"
+            ),
+    )
+
+val hasEnvironmentSigning =
+    environmentValues.values.any {
+        !it.isNullOrBlank()
+    }
+
+val releaseSigning =
+    localSigning
+        ?: if (
+            hasEnvironmentSigning
+        ) {
+            requireSigning(
+                "Android signing environment",
+                environmentValues
+            )
+        } else {
+            null
+        }
+
+val releaseStore =
+    releaseSigning
+        ?.getValue("storeFile")
+        ?.let(rootProject::file)
+
+if (
+    releaseStore != null &&
+    !releaseStore.isFile
+) {
+    throw GradleException(
+        "Release keystore not found"
+    )
 }
 
 android {
-    namespace = "com.qroadscan.lightcal"
-    compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    namespace =
+        "com.qroadscan.nazacam"
+
+    compileSdk =
+        flutter.compileSdkVersion
+
+    ndkVersion =
+        flutter.ndkVersion
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility =
+            JavaVersion.VERSION_17
+
+        targetCompatibility =
+            JavaVersion.VERSION_17
     }
 
     defaultConfig {
-        applicationId = "com.qroadscan.lightcal"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
-        targetSdk = flutter.targetSdkVersion
-        versionCode = flutter.versionCode
-        versionName = flutter.versionName
+        applicationId =
+            "com.qroadscan.nazacam"
+
+        minSdk =
+            26
+
+        targetSdk =
+            flutter.targetSdkVersion
+
+        versionCode =
+            flutter.versionCode
+
+        versionName =
+            flutter.versionName
+
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters +=
+                "arm64-v8a"
         }
     }
 
     signingConfigs {
-        if (hasReleaseSigning) {
+        if (
+            releaseSigning != null
+        ) {
             create("release") {
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
-                storeFile = file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
+                keyAlias =
+                    releaseSigning
+                        .getValue(
+                            "keyAlias"
+                        )
+
+                keyPassword =
+                    releaseSigning
+                        .getValue(
+                            "keyPassword"
+                        )
+
+                storeFile =
+                    checkNotNull(
+                        releaseStore
+                    )
+
+                storePassword =
+                    releaseSigning
+                        .getValue(
+                            "storePassword"
+                        )
             }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                // Local fallback so release builds still work before a private
-                // upload keystore is supplied through GitHub Actions secrets.
-                signingConfigs.getByName("debug")
+            isMinifyEnabled =
+                true
+
+            isShrinkResources =
+                true
+
+            if (
+                releaseSigning != null
+            ) {
+                signingConfig =
+                    signingConfigs
+                        .getByName(
+                            "release"
+                        )
             }
         }
     }
@@ -64,7 +228,9 @@ android {
 
 kotlin {
     compilerOptions {
-        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+        jvmTarget =
+            org.jetbrains.kotlin.gradle.dsl
+                .JvmTarget.JVM_17
     }
 }
 

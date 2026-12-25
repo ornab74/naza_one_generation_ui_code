@@ -1,17 +1,3 @@
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-        gradlePluginPortal()
-    }
-    dependencies {
-        // Some transitive Android plugins still apply kotlin-android through
-        // Gradle's legacy apply-plugin path. Keep KGP on the buildscript
-        // classpath until every plugin has migrated to AGP 9 built-in Kotlin.
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0")
-    }
-}
-
 allprojects {
     repositories {
         google()
