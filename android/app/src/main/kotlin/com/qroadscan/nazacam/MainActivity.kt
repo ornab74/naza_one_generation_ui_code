@@ -310,12 +310,15 @@ private class Index(
     override fun onConfigure(
         db: SQLiteDatabase
     ) {
-        db.execSQL(
-            "PRAGMA secure_delete=ON"
-        )
-        db.execSQL(
-            "PRAGMA synchronous=FULL"
-        )
+        super.onConfigure(db)
+
+        // Use Android SQLite APIs instead of executing PRAGMA queries
+        // through execSQL(). Android rejects query-returning statements
+        // passed to execSQL() on some SQLite versions.
+        db.setForeignKeyConstraintsEnabled(false)
+
+        // WAL is enabled through SQLiteOpenHelper below, outside this
+        // callback. Do not execute PRAGMA journal_mode here.
     }
 
     override fun onCreate(
