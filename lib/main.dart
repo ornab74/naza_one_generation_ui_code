@@ -1425,7 +1425,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     }
     return {
       ...cameraConfiguration(selected, selectedProfile, settings.mode, dual),
-      if (second != null) 'secondary': second,
+      'secondary': ?second,
       'segmentSeconds': settings.segmentSeconds,
       'storageBytes': settings.storageBytes,
       'reserveBytes': settings.reserveBytes,
