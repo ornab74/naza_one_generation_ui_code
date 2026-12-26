@@ -16,11 +16,13 @@ import android.content.pm.ServiceInfo
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.display.DisplayManager
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -857,6 +859,11 @@ private class HardenedStorage(
     }
 }
 
+// A HAL may report a nominal 30 fps as 33,333,334 ns per frame. Integer
+// truncation to 29 would drop cameras that offer only a fixed 30 fps range.
+private fun frameLimit(durationNs: Long): Int =
+    (1_000_000_000.0 / durationNs + 0.1).toInt().coerceAtLeast(1)
+
 private class HardenedCameraDiscovery(context: Context) {
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
@@ -903,13 +910,13 @@ private class HardenedCameraDiscovery(context: Context) {
                     }
                     val aeMaxFps = aeRanges.maxOfOrNull { it.upper } ?: 30
                     val recordMaxFps = if (recordDuration > 0L) {
-                        (1_000_000_000L / recordDuration).toInt().coerceAtLeast(1)
+                        frameLimit(recordDuration)
                     } else {
                         aeMaxFps
                     }
                     val combinedDuration = max(recordDuration, previewDuration)
                     val combinedMaxFps = if (size in previewSizes && combinedDuration > 0L) {
-                        (1_000_000_000L / combinedDuration).toInt().coerceAtLeast(1)
+                        frameLimit(combinedDuration)
                     } else if (size in previewSizes) {
                         aeMaxFps
                     } else {
@@ -942,6 +949,7 @@ private class HardenedCameraDiscovery(context: Context) {
                         "type" to if (external) "externalCamera" else "camera2",
                         "connected" to true,
                         "rearFacing" to (facing == CameraCharacteristics.LENS_FACING_BACK),
+                        "frontFacing" to (facing == CameraCharacteristics.LENS_FACING_FRONT),
                         "recordingSupported" to formats.isNotEmpty(),
                         "previewSupported" to formats.values.any {
                             it["previewSupported"] == true
@@ -980,11 +988,13 @@ private object HardenedEncoders {
         fps: Int,
         hevcBitrate: Int,
         avcBitrate: Int,
+        preferAvc: Boolean = false,
     ): HardenedConfiguredEncoder {
         val mimes = when (requestedCodec) {
             "hevc" -> listOf(HardenedContract.mimeHevc)
             "avc" -> listOf(HardenedContract.mimeAvc)
-            else -> listOf(HardenedContract.mimeHevc, HardenedContract.mimeAvc)
+            else -> if (preferAvc) listOf(HardenedContract.mimeAvc, HardenedContract.mimeHevc)
+                else listOf(HardenedContract.mimeHevc, HardenedContract.mimeAvc)
         }
         val failures = ArrayList<String>()
         for (mime in mimes) {
@@ -1072,7 +1082,7 @@ private class HardenedSegmentWriter(
     private val cameraRole: String,
     private val sessionId: String,
     private val choice: HardenedEncoderChoice,
-    private val orientation: Int,
+    private var orientation: Int,
     private val onFailure: (String) -> Unit,
     private val onFinalized: (HardenedRecord) -> Unit,
 ) {
@@ -1087,6 +1097,7 @@ private class HardenedSegmentWriter(
     private var samples = 0L
     private var segmentBytes = 0L
     private var rotationRequested = false
+    private var nextOrientation = orientation
     private var protectCurrent = false
     private var protectNext = 0
 
@@ -1094,9 +1105,13 @@ private class HardenedSegmentWriter(
         if (format == null) format = value
     }
 
+    fun updateOrientation(degrees: Int) {
+        nextOrientation = degrees
+    }
+
     fun requestSyncFrameIfDue(): Boolean {
         if (rotationRequested || firstPts < 0L || lastPts < 0L) return false
-        if (lastPts - firstPts < segmentSeconds * 1_000_000L) return false
+        if (nextOrientation == orientation && lastPts - firstPts < segmentSeconds * 1_000_000L) return false
         rotationRequested = true
         return true
     }
@@ -1114,6 +1129,9 @@ private class HardenedSegmentWriter(
         val mediaFormat = format ?: error("Encoder output format unavailable")
         val newMuxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
+            // A track has one fixed transform. Keep the old hint and signed
+            // metadata together until the next segment's first keyframe.
+            orientation = nextOrientation
             newMuxer.setOrientationHint(orientation)
             track = newMuxer.addTrack(mediaFormat)
             newMuxer.start()
@@ -1148,7 +1166,7 @@ private class HardenedSegmentWriter(
         if (muxer == null) {
             if (!keyframe) return
             begin(info.presentationTimeUs)
-        } else if (rotationRequested && keyframe) {
+        } else if ((rotationRequested || nextOrientation != orientation) && keyframe) {
             finish()
             begin(info.presentationTimeUs)
         }
@@ -1247,6 +1265,18 @@ private data class HardenedCaptureConfig(
     val adaptiveQuality: Boolean,
 )
 
+private data class CameraPreview(
+    val entry: TextureRegistry.SurfaceTextureEntry,
+    val surface: Surface,
+)
+
+private fun CameraOrientation.statusFields(display: Int): Map<String, Any> = mapOf(
+    "orientation" to videoDegrees(display),
+    "previewOrientation" to previewDegrees(display),
+    "previewSwapDimensions" to (sensor % 180 != 0),
+    "previewMirrored" to front,
+)
+
 private class HardenedEngine(private val context: Context) {
     private val workerThread = HandlerThread("NazaCamEngineV2").apply { start() }
     val handler = Handler(workerThread.looper)
@@ -1265,8 +1295,7 @@ private class HardenedEngine(private val context: Context) {
 
     private var eventSink: EventChannel.EventSink? = null
     private var textureRegistry: TextureRegistry? = null
-    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
-    private var previewSurface: Surface? = null
+    private val previews = mutableMapOf<String, CameraPreview>()
     private var camera: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var encoder: MediaCodec? = null
@@ -1290,7 +1319,8 @@ private class HardenedEngine(private val context: Context) {
     private var previousFrameTime = 0L
     private var currentBitrate = 0
     private var bitrateReduced = false
-    private var captureOrientation = 0
+    private var captureOrientation = CameraOrientation(0, false, -1)
+    private var displayRotation = 0
     private var captureSessionId = ""
     private var dual: DualCapture? = null
 
@@ -1314,6 +1344,43 @@ private class HardenedEngine(private val context: Context) {
         return value as T
     }
 
+    private fun createPreview(id: String, width: Int, height: Int) {
+        val registry = textureRegistry ?: error("Flutter texture registry unavailable")
+        previews[id] = onUiThreadBlocking {
+            val entry = registry.createSurfaceTexture()
+            try {
+                val texture = entry.surfaceTexture()
+                texture.setDefaultBufferSize(width, height)
+                CameraPreview(entry, Surface(texture))
+            } catch (exception: Exception) {
+                entry.release()
+                throw exception
+            }
+        }
+    }
+
+    private fun releasePreviews() {
+        for (output in previews.values) {
+            try {
+                output.surface.release()
+                onUiThreadBlocking { output.entry.release() }
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Flutter texture release failed", exception)
+            }
+        }
+        previews.clear()
+    }
+
+    fun displayChanged(degrees: Int) {
+        handler.post {
+            if (!running.get() || displayRotation == degrees) return@post
+            displayRotation = degrees
+            writer?.updateOrientation(captureOrientation.videoDegrees(degrees))
+            dual?.displayChanged(degrees)
+            emit("recorder", status())
+        }
+    }
+
     fun setTextureRegistry(value: TextureRegistry?) {
         handler.post { textureRegistry = value }
     }
@@ -1329,7 +1396,7 @@ private class HardenedEngine(private val context: Context) {
         handler.post {
             eventSink = null
             textureRegistry = null
-            if (running.get() && textureEntry != null) {
+            if (running.get() && previews.isNotEmpty()) {
                 fail("Flutter preview host detached")
             }
         }
@@ -1352,11 +1419,19 @@ private class HardenedEngine(private val context: Context) {
     }
 
     fun cameras(): List<Map<String, Any?>> {
+        val cameras = HardenedCameraDiscovery(context).discover()
         val groups = if (Build.VERSION.SDK_INT >= 30) cameraManager.concurrentCameraIds else emptySet()
-        return HardenedCameraDiscovery(context).discover().map { camera ->
+        return cameras.map { camera ->
             val id = camera["id"].toString()
-            camera + ("concurrentWith" to groups.filter { id in it }.flatten()
-                .filter { it != id }.distinct())
+            val advertised = groups.filter { id in it }.flatten().filter { it != id }.distinct()
+            // Only expose public, opposite-facing IDs for an explicit, unverified
+            // trial. Never label such a pair as advertised or open it on discovery.
+            val trial = if (Build.VERSION.SDK_INT >= 30) cameras.filter { peer ->
+                peer["id"] != id && peer["id"].toString() !in advertised &&
+                    ((camera["rearFacing"] == true && peer["frontFacing"] == true) ||
+                        (camera["frontFacing"] == true && peer["rearFacing"] == true))
+            }.map { it["id"].toString() } else emptyList()
+            camera + mapOf("concurrentWith" to advertised, "trialWith" to trial)
         }
     }
 
@@ -1368,16 +1443,16 @@ private class HardenedEngine(private val context: Context) {
         else -> "external"
     }
 
-    private fun orientation(args: Map<*, *>, displayRotation: Int = 0): Int {
+    private fun orientation(args: Map<*, *>): CameraOrientation {
         val manual = args.intValue("rotation", 0, 0, 270)
-        if (!args.boolValue("autoRotation", manual == 0)) return (manual / 90) * 90
         val characteristics = cameraManager.getCameraCharacteristics(args.stringValue("cameraId"))
-        val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: manual
+        val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         val front = characteristics.get(CameraCharacteristics.LENS_FACING) ==
             CameraCharacteristics.LENS_FACING_FRONT
-        val sign = if (front) 1 else -1
-        val degrees = (sensor - displayRotation * sign + 360) % 360
-        return (degrees / 90) * 90
+        return CameraOrientation(
+            sensor, front,
+            if (args.boolValue("autoRotation", manual == 0)) -1 else manual / 90 * 90,
+        )
     }
 
     private fun sealFailure(message: String) {
@@ -1416,15 +1491,15 @@ private class HardenedEngine(private val context: Context) {
         "fps" to (dual?.fps() ?: measuredFps),
         "dual" to (dual != null),
         "streams" to (dual?.status() ?: emptyList<Map<String, Any?>>()),
+        "cameraId" to captureConfig?.cameraId,
         "width" to (captureConfig?.width ?: 0),
         "height" to (captureConfig?.height ?: 0),
-        "orientation" to captureOrientation,
         "pendingSeals" to storage.pending(),
-        "texture" to textureEntry?.id(),
+        "texture" to captureConfig?.let { previews[it.cameraId]?.entry?.id() },
         "hardware" to (encoderChoice != null || dual != null),
-        "preview" to (textureEntry != null),
+        "preview" to previews.isNotEmpty(),
         "started" to started,
-    )
+    ) + captureOrientation.statusFields(displayRotation)
 
     fun telemetry(): Map<String, Any?> {
         val activity = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -1525,7 +1600,7 @@ private class HardenedEngine(private val context: Context) {
             )
         }
         if (limitingDuration > 0L) {
-            val maximumFps = (1_000_000_000L / limitingDuration).toInt().coerceAtLeast(1)
+            val maximumFps = frameLimit(limitingDuration)
             check(fps <= maximumFps) {
                 "Selected camera outputs support at most $maximumFps FPS at ${width}x$height"
             }
@@ -1593,6 +1668,8 @@ private class HardenedEngine(private val context: Context) {
         check(storage.pending() == 0) { "Wait for previous footage to finish sealing" }
         if (record) storage.ensureEvidence()
         val second = args.mapValue("secondary")
+        displayRotation = args.intValue("displayRotation", 0, 0, 270)
+        captureOrientation = orientation(args)
         if (second.isNotEmpty()) {
             check(record) { "Dual capture requires recording mode" }
             check(Build.VERSION.SDK_INT >= 30) { "Concurrent recording requires Android 11 or newer" }
@@ -1642,7 +1719,6 @@ private class HardenedEngine(private val context: Context) {
         currentBitrate = configured?.choice?.bitrate ?: 0
         bitrateReduced = false
         captureSessionId = randomId()
-        captureOrientation = orientation(args, args.intValue("displayRotation", 0, 0, 270))
         captureConfig = HardenedCaptureConfig(
             cameraId,
             mode,
@@ -1662,21 +1738,13 @@ private class HardenedEngine(private val context: Context) {
                 encoderChoice = configured.choice
                 writer = HardenedSegmentWriter(
                     storage, segmentSeconds, cameraId, role(cameraId), captureSessionId,
-                    configured.choice, captureOrientation, ::sealFailure, ::segmentFinalized,
+                    configured.choice, captureOrientation.videoDegrees(displayRotation),
+                    ::sealFailure, ::segmentFinalized,
                 )
                 acquireWakeLock()
             }
 
-            if (preview) {
-                val registry = textureRegistry ?: error("Flutter texture registry unavailable")
-                val entry = onUiThreadBlocking { registry.createSurfaceTexture() }
-                textureEntry = entry
-                previewSurface = onUiThreadBlocking {
-                    val surfaceTexture = entry.surfaceTexture()
-                    surfaceTexture.setDefaultBufferSize(width, height)
-                    Surface(surfaceTexture)
-                }
-            }
+            if (preview) createPreview(cameraId, width, height)
 
             val localAttempt = openCamera(localGeneration)
             armStartupTimeout(localGeneration, localAttempt)
@@ -1692,32 +1760,50 @@ private class HardenedEngine(private val context: Context) {
     private fun startDual(args: Map<*, *>, second: Map<*, *>) {
         val primaryId = args.stringValue("cameraId")
         val secondaryId = second.stringValue("cameraId")
-        check(primaryId != secondaryId && cameraManager.concurrentCameraIds.any {
-            primaryId in it && secondaryId in it
-        }) { "Selected cameras are not an Android-advertised concurrent pair" }
+        check(primaryId != secondaryId && secondaryId in cameraManager.cameraIdList) {
+            "Select two different, available cameras"
+        }
+        val advertised = cameraManager.concurrentCameraIds.any { primaryId in it && secondaryId in it }
+        val roles = setOf(role(primaryId), role(secondaryId))
+        val trial = !advertised && args.boolValue("tryUnlistedPair") && roles == setOf("rear", "front")
+        check(advertised || trial) {
+            "Android no longer lists this pair. Rescan and select a second camera again."
+        }
         val preview = args.stringValue("mode") == "recordAndPreview"
-        fun spec(source: Map<*, *>, showPreview: Boolean): DualSpec {
+        val secondaryOrientation = orientation(second)
+        fun spec(source: Map<*, *>, primary: Boolean, smaller: Boolean): DualSpec {
             val id = source.stringValue("cameraId")
-            val format = source.mapValue("format")
+            val format = if (smaller && source.mapValue("fallbackFormat").isNotEmpty()) {
+                source.mapValue("fallbackFormat")
+            } else source.mapValue("format")
             val width = format.intValue("width", 1280, 160, 3840)
             val height = format.intValue("height", 720, 120, 2160)
             val fps = format.intValue("fps", 20, 5, 30)
             check(max(width, height) <= 1280 && min(width, height) <= 720) {
                 "Dual capture currently supports up to 720p per camera"
             }
-            validateCameraFormat(id, width, height, fps, true, showPreview)
             return DualSpec(
                 id, role(id), width, height, fps,
                 source.stringValue("codec", "automatic"),
                 source.intValue("hevcBitrate", 1_800_000, 200_000, 8_000_000),
                 source.intValue("avcBitrate", 3_000_000, 200_000, 12_000_000),
-                orientation(source, args.intValue("displayRotation", 0, 0, 270)), showPreview,
+                if (primary) captureOrientation else secondaryOrientation,
+                preview && (primary || format.boolValue("previewSupported")),
             )
         }
-        val firstSpec = spec(args, preview)
-        val secondSpec = spec(second, false)
+        fun pair(smaller: Boolean) = listOf(
+            spec(args, primary = true, smaller = smaller),
+            spec(second, primary = false, smaller = smaller),
+        )
+        val compact = pair(smaller = true)
+        val plans = buildList {
+            if (!trial) add(pair(smaller = false))
+            add(compact)
+            if (!trial && compact.last().preview) {
+                add(listOf(compact.first(), compact.last().copy(preview = false)))
+            }
+        }.distinct()
         captureSessionId = randomId()
-        captureOrientation = firstSpec.rotation
         generation++
         val currentGeneration = generation
         state = "starting"
@@ -1727,44 +1813,50 @@ private class HardenedEngine(private val context: Context) {
         bytesWritten = 0L
         measuredFps = 0.0
         currentBitrate = 0
-        captureConfig = HardenedCaptureConfig(
-            primaryId, args.stringValue("mode"), firstSpec.width, firstSpec.height,
-            firstSpec.fps, false, args.boolValue("thermalProtection", true),
-            args.boolValue("adaptiveQuality", true),
-        )
         running.set(true)
         try {
             acquireWakeLock()
-            if (preview) {
-                val registry = textureRegistry ?: error("Flutter texture registry unavailable")
-                val entry = onUiThreadBlocking { registry.createSurfaceTexture() }
-                textureEntry = entry
-                previewSurface = onUiThreadBlocking {
-                    val surface = entry.surfaceTexture()
-                    surface.setDefaultBufferSize(firstSpec.width, firstSpec.height)
-                    Surface(surface)
+            for ((index, specs) in plans.withIndex()) {
+                for (item in specs) {
+                    validateCameraFormat(item.id, item.width, item.height, item.fps, true, item.preview)
+                    if (item.preview) createPreview(item.id, item.width, item.height)
                 }
+                val coordinator = DualCapture(
+                    context, handler, storage, specs, previews, displayRotation, trial,
+                    args.intValue("segmentSeconds", 60, 30, 300), captureSessionId,
+                    ::segmentFinalized, ::sealFailure,
+                    onReady = {
+                        if (running.get() && generation == currentGeneration) {
+                            state = "recording"
+                            emit("recorder", status())
+                        }
+                    },
+                    onError = { message ->
+                        handler.post {
+                            if (running.get() && generation == currentGeneration) fail(message)
+                        }
+                    },
+                )
+                // Retry only before opening a camera or starting a recording.
+                try {
+                    coordinator.prepare(preferAvc = trial || index > 0)
+                } catch (exception: DualSetupException) {
+                    releasePreviews()
+                    if (index == plans.lastIndex) throw exception
+                    continue
+                }
+                dual = coordinator
+                val primary = specs.first()
+                captureConfig = HardenedCaptureConfig(
+                    primaryId, args.stringValue("mode"), primary.width, primary.height,
+                    primary.fps, false, args.boolValue("thermalProtection", true),
+                    args.boolValue("adaptiveQuality", true),
+                )
+                coordinator.start()
+                handler.postDelayed(monitorRunnable, HardenedContract.monitorMs)
+                emit("recorder", status())
+                return
             }
-            val coordinator = DualCapture(
-                context, handler, storage, listOf(firstSpec, secondSpec), previewSurface,
-                args.intValue("segmentSeconds", 60, 30, 300), captureSessionId,
-                ::segmentFinalized, ::sealFailure,
-                onReady = {
-                    if (running.get() && generation == currentGeneration) {
-                        state = "recording"
-                        emit("recorder", status())
-                    }
-                },
-                onError = { message ->
-                    handler.post {
-                        if (running.get() && generation == currentGeneration) fail(message)
-                    }
-                },
-            )
-            dual = coordinator
-            coordinator.start()
-            handler.postDelayed(monitorRunnable, HardenedContract.monitorMs)
-            emit("recorder", status())
         } catch (exception: Exception) {
             stopInternal(failed = true, failureMessage = exception.message)
             throw exception
@@ -1894,7 +1986,7 @@ private class HardenedEngine(private val context: Context) {
         val config = captureConfig ?: error("Capture configuration unavailable")
         val surfaces = ArrayList<Surface>()
         encoderSurface?.let(surfaces::add)
-        previewSurface?.let(surfaces::add)
+        previews[config.cameraId]?.surface?.let(surfaces::add)
         check(surfaces.isNotEmpty()) { "No camera output surfaces" }
 
         val record = config.mode != "previewOnly"
@@ -2158,21 +2250,7 @@ private class HardenedEngine(private val context: Context) {
         } catch (_: Exception) {
         }
         encoderSurface = null
-        try {
-            previewSurface?.release()
-        } catch (_: Exception) {
-        }
-        previewSurface = null
-
-        val entry = textureEntry
-        textureEntry = null
-        if (entry != null) {
-            try {
-                onUiThreadBlocking { entry.release() }
-            } catch (exception: Exception) {
-                Log.w(HardenedContract.logTag, "Flutter texture release failed", exception)
-            }
-        }
+        releasePreviews()
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {
@@ -2254,6 +2332,8 @@ private class HardenedEngine(private val context: Context) {
 }
 
 
+private class DualSetupException(message: String) : IllegalStateException(message)
+
 private data class DualSpec(
     val id: String,
     val role: String,
@@ -2263,7 +2343,7 @@ private data class DualSpec(
     val codec: String,
     val hevcBitrate: Int,
     val avcBitrate: Int,
-    val rotation: Int,
+    val orientation: CameraOrientation,
     val preview: Boolean,
 )
 
@@ -2278,7 +2358,9 @@ private class DualCapture(
     private val handler: Handler,
     private val storage: HardenedStorage,
     specs: List<DualSpec>,
-    private val preview: Surface?,
+    private val previews: Map<String, CameraPreview>,
+    private var displayRotation: Int,
+    private val trial: Boolean,
     private val segmentSeconds: Int,
     private val sessionId: String,
     private val onFinalized: (HardenedRecord) -> Unit,
@@ -2303,6 +2385,13 @@ private class DualCapture(
         var oldTime = 0L
         var lastFrameAt = 0L
         var eos = false
+
+        fun releaseEncoder() {
+            try { configured?.codec?.stop() } catch (_: Exception) {}
+            try { configured?.codec?.release() } catch (_: Exception) {}
+            try { configured?.surface?.release() } catch (_: Exception) {}
+            configured = null
+        }
     }
 
     private val pipes = specs.map { Pipe(it) }
@@ -2329,50 +2418,77 @@ private class DualCapture(
             "codec" to it.configured?.choice?.mime,
             "width" to it.spec.width,
             "height" to it.spec.height,
-            "orientation" to it.spec.rotation,
+            "texture" to previews[it.spec.id]?.entry?.id(),
             "preview" to it.spec.preview,
-        )
+        ) + it.spec.orientation.statusFields(displayRotation)
+    }
+
+    fun displayChanged(degrees: Int) {
+        displayRotation = degrees
+        for (pipe in pipes) {
+            pipe.writer?.updateOrientation(pipe.spec.orientation.videoDegrees(degrees))
+        }
     }
 
     private fun fail(message: String) {
         if (!active || failed) return
         failed = true
-        onError(message)
+        onError(if (trial && !ready) "Dual trial failed. $message" else message)
     }
 
     private val timeout = Runnable {
         if (active && !ready) fail("Both cameras did not deliver video before the startup deadline")
     }
 
-    @SuppressLint("MissingPermission")
-    fun start() {
+    fun prepare(preferAvc: Boolean) {
         check(pipes.size == 2 && pipes[0].spec.id != pipes[1].spec.id)
-        check(app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            "Camera permission missing"
+        try {
+            configureOutputs(preferAvc)
+            // For unlisted pairs this query is always false by API contract.
+            // Only an explicitly selected front/rear trial can reach openCamera
+            // without it. The platform still grants or denies each public ID.
+            if (!trial) {
+                val configs = pipes.associate {
+                    it.spec.id to checkNotNull(it.sessionConfig)
+                }.toMutableMap()
+                if (!manager.isConcurrentSessionConfigurationSupported(configs)) {
+                    throw DualSetupException("Android rejected both camera streams. Try Record only.")
+                }
+            }
+            val anticipated = bitrate().toLong() * segmentSeconds / 8L
+            check(storage.maintain(anticipated * 2L + 2L * HardenedContract.mib)) {
+                "Insufficient storage for two encrypted recording streams"
+            }
+        } catch (exception: Exception) {
+            pipes.forEach { it.releaseEncoder() }
+            throw exception
         }
-        check(manager.concurrentCameraIds.any { group -> pipes.all { it.spec.id in group } }) {
-            "Camera pair is not advertised as concurrent"
-        }
-        active = true
+    }
+
+    private fun configureOutputs(preferAvc: Boolean) {
         val now = SystemClock.elapsedRealtime()
         // Allocate both encoders first; never open one camera and silently
         // downgrade the request if the second encoder cannot be allocated.
         for (pipe in pipes) {
             val spec = pipe.spec
-            val configured = HardenedEncoders.configure(
-                spec.codec, spec.width, spec.height, spec.fps,
-                spec.hevcBitrate, spec.avcBitrate,
-            )
+            val configured = try {
+                HardenedEncoders.configure(
+                    spec.codec, spec.width, spec.height, spec.fps,
+                    spec.hevcBitrate, spec.avcBitrate, preferAvc,
+                )
+            } catch (exception: Exception) {
+                throw DualSetupException("Cannot start the ${spec.role} encoder. ${exception.message}")
+            }
             pipe.configured = configured
             pipe.currentBitrate = configured.choice.bitrate
             pipe.oldTime = now
             pipe.lastFrameAt = now
             pipe.writer = HardenedSegmentWriter(
                 storage, segmentSeconds, spec.id, spec.role, sessionId,
-                configured.choice, spec.rotation, onSealFailure, onFinalized,
+                configured.choice, spec.orientation.videoDegrees(displayRotation), onSealFailure, onFinalized,
             )
             val surfaces = arrayListOf(configured.surface)
-            if (spec.preview) surfaces.add(preview ?: error("Primary preview surface missing"))
+            if (spec.preview) surfaces.add(previews.getValue(spec.id).surface)
             pipe.sessionConfig = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
                 surfaces.map { OutputConfiguration(it) },
@@ -2402,56 +2518,71 @@ private class DualCapture(
                 },
             )
         }
-        val anticipated = bitrate().toLong() * segmentSeconds / 8L
-        check(storage.maintain(anticipated * 2L + 2L * HardenedContract.mib)) {
-            "Insufficient storage for two encrypted recording streams"
-        }
-        val configs = pipes.associate { it.spec.id to checkNotNull(it.sessionConfig) }.toMutableMap()
-        check(manager.isConcurrentSessionConfigurationSupported(configs)) {
-            "This camera pair cannot support the selected streams. Try lower quality or Record only."
-        }
+    }
+
+    fun start() {
+        active = true
         handler.postDelayed(timeout, 20_000L)
-        for (pipe in pipes) {
-            check(app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                "Camera permission revoked"
+        try {
+            for (pipe in pipes) open(pipe)
+        } catch (exception: CameraAccessException) {
+            when (exception.reason) {
+                CameraAccessException.MAX_CAMERAS_IN_USE ->
+                    error("Android refused a second camera. Close other camera apps or use a single camera.")
+                CameraAccessException.CAMERA_IN_USE -> error("Camera busy. Close other camera apps and retry.")
+                else -> throw exception
             }
-            manager.openCamera(pipe.spec.id, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    if (!active || failed) {
-                        device.close()
-                        return
-                    }
-                    pipe.device = device
-                    if (pipes.all { it.device != null }) {
-                        try {
-                            // The all-open barrier is essential for concurrent Camera2.
-                            for (item in pipes) {
-                                checkNotNull(item.device).createCaptureSession(checkNotNull(item.sessionConfig))
-                            }
-                        } catch (exception: Exception) {
-                            fail("Dual camera session: " + exception.message)
-                        }
-                    }
-                }
-
-                override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    fail("Camera disconnected: " + pipe.spec.role)
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    fail("Camera " + pipe.spec.role + " failed: " + error)
-                }
-            }, handler)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun open(pipe: Pipe) {
+        check(app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            "Camera permission revoked"
+        }
+        manager.openCamera(pipe.spec.id, object : CameraDevice.StateCallback() {
+            override fun onOpened(device: CameraDevice) {
+                if (!active || failed) {
+                    device.close()
+                    return
+                }
+                pipe.device = device
+                if (pipes.all { it.device != null }) {
+                    try {
+                        // The all-open barrier is essential for concurrent Camera2.
+                        for (item in pipes) {
+                            checkNotNull(item.device).createCaptureSession(checkNotNull(item.sessionConfig))
+                        }
+                    } catch (exception: Exception) {
+                        fail("Dual camera session: " + exception.message)
+                    }
+                }
+            }
+
+            override fun onDisconnected(device: CameraDevice) {
+                device.close()
+                fail(if (trial && !ready) "Android disconnected the ${pipe.spec.role} camera when opening both."
+                    else "Camera disconnected: " + pipe.spec.role)
+            }
+
+            override fun onError(device: CameraDevice, error: Int) {
+                device.close()
+                fail(when (error) {
+                    CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ->
+                        "Android refused a second camera. Close other camera apps or use a single camera."
+                    CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ->
+                        "Camera busy. Close other camera apps and retry."
+                    else -> "Camera " + pipe.spec.role + " failed: " + error
+                })
+            }
+        }, handler)
     }
 
     private fun beginRepeating(pipe: Pipe) {
         val spec = pipe.spec
         val request = checkNotNull(pipe.device).createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         request.addTarget(checkNotNull(pipe.configured).surface)
-        if (spec.preview) request.addTarget(checkNotNull(preview))
+        if (spec.preview) request.addTarget(previews.getValue(spec.id).surface)
         val characteristics = manager.getCameraCharacteristics(spec.id)
         val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         val range = ranges?.filter { spec.fps in it.lower..it.upper }
@@ -2588,10 +2719,7 @@ private class DualCapture(
                 failures.add(pipe.spec.role + " finalization: " + exception.message)
             }
             pipe.writer = null
-            try { pipe.configured?.codec?.stop() } catch (_: Exception) {}
-            try { pipe.configured?.codec?.release() } catch (_: Exception) {}
-            try { pipe.configured?.surface?.release() } catch (_: Exception) {}
-            pipe.configured = null
+            pipe.releaseEncoder()
         }
         if (failures.isNotEmpty()) error(failures.joinToString("; "))
     }
@@ -2695,6 +2823,29 @@ class MainActivity : FlutterActivity() {
     private var eventChannel: EventChannel? = null
     private var pendingSave: Pair<File, MethodChannel.Result>? = null
 
+    @Suppress("DEPRECATION")
+    private fun displayDegrees() = windowManager.defaultDisplay.rotation * 90
+
+    // A 180 degree landscape flip need not trigger onConfigurationChanged.
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            engine.displayChanged(displayDegrees())
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, main)
+        engine.displayChanged(displayDegrees())
+    }
+
+    override fun onStop() {
+        getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
+        super.onStop()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         engine = HardenedRuntime.engine(this)
@@ -2761,10 +2912,8 @@ class MainActivity : FlutterActivity() {
             "storage" -> async("storage status", result, engine::storageStatus)
 
             "start" -> {
-                @Suppress("DEPRECATION")
-                val displayRotation = windowManager.defaultDisplay.rotation * 90
                 val startArgs = args.entries.associate { it.key.toString() to it.value }.toMutableMap()
-                startArgs["displayRotation"] = displayRotation
+                startArgs["displayRotation"] = displayDegrees()
                 val serviceIntent = Intent(this, DriveRecordingService::class.java)
                 try {
                     if (Build.VERSION.SDK_INT >= 26) {
@@ -2927,57 +3076,5 @@ class MainActivity : FlutterActivity() {
         eventChannel?.setStreamHandler(null)
         engine.detachFlutter()
         super.cleanUpFlutterEngine(flutterEngine)
-    }
-}
-
-
-/** Local playback of a verified, user-requested cache copy; no network URI. */
-class NazaPlaybackActivity : android.app.Activity() {
-    private var video: android.widget.VideoView? = null
-    private var staged: File? = null
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        try {
-            val root = File(cacheDir, "naza-exports").canonicalFile
-            val path = intent.getStringExtra("path") ?: error("Missing recording")
-            val file = File(path).canonicalFile
-            check(file.path.startsWith(root.path + File.separator) &&
-                file.isFile && file.extension == "mp4") { "Invalid playback file" }
-            staged = file
-            val frame = android.widget.FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
-            val view = android.widget.VideoView(this)
-            video = view
-            frame.addView(view, android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.view.Gravity.CENTER,
-            ))
-            setContentView(frame)
-            val controls = android.widget.MediaController(this)
-            controls.setAnchorView(view)
-            view.setMediaController(controls)
-            view.setOnErrorListener { _, _, _ ->
-                android.widget.Toast.makeText(this, "Unable to decode this video on the device", android.widget.Toast.LENGTH_LONG).show()
-                finish()
-                true
-            }
-            view.setVideoPath(file.absolutePath)
-            view.start()
-        } catch (exception: Exception) {
-            android.widget.Toast.makeText(this, exception.message, android.widget.Toast.LENGTH_LONG).show()
-            finish()
-        }
-    }
-
-    override fun onPause() {
-        video?.pause()
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        video?.stopPlayback()
-        if (isFinishing) staged?.parentFile?.deleteRecursively()
-        super.onDestroy()
     }
 }

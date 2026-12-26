@@ -68,16 +68,22 @@ encrypted sidecar implementations are complete.
 
 ## Naza Cam 1.2 evidence and concurrent capture
 
-- Cameras: select a primary camera, then choose a second camera from the pair
-  combinations actually advertised by Android. Select Record only or Record +
-  primary-camera preview. Dual capture is deliberately limited to compatible
-  stream sizes up to 720p per camera and needs two functioning hardware encoders.
-  Both cameras must open before session configuration, and the exact output
-  surfaces must pass the concurrent-session query. An unsupported pair or a
-  failed stream stops capture visibly instead of silently claiming both recorded.
-- Camera profile: automatic orientation uses the sensor and display rotation at
-  capture start; select 0/90/180/270 to override vendor metadata. Restart capture
-  after changing orientation. Preview scaling preserves the real buffer aspect.
+- On Android 11 or later, open Cameras and select a primary and a second
+  camera. Record + display shows both feeds when supported. Record only uses
+  fewer camera outputs. Dual recording needs two hardware encoders.
+- Android-listed pairs are checked with the exact output surfaces. The app
+  tries up to 720p per camera, then a lower load and, if needed, only the
+  primary preview. Both cameras still record independent clips.
+- “Try dual” identifies an unlisted front/rear pair. Selecting one explicitly
+  permits a low-resolution attempt with public Camera2 IDs. Start capture
+  on Drive. Both cameras must open and send video before REC appears. If the
+  phone refuses, switch back to one camera. A phone's built-in camera app
+  may have options that Android does not expose to third-party apps.
+- Leave each camera's orientation on Automatic for either landscape mount.
+  If the display flips, the preview adjusts immediately and new MP4 segments
+  begin at the next keyframes. A manual angle overrides automatic rotation.
+  Mirror switches affect the display only. For older upside-down clips,
+  tap the player and select Rotate 180°. This leaves the file unchanged.
 - Library: stop capture while parked and wait for pending seals. Play, Share MP4,
   Save MP4, and signed evidence ZIP actions are available. Old clips remain
   playable but are labeled legacy. Incident locks are separate from encryption.
@@ -97,3 +103,14 @@ encrypted sidecar implementations are complete.
 - Do not operate library playback or export while driving. Use the factory
   backup-camera safety display when reversing; Android camera access can be
   interrupted by the vehicle or system.
+
+### Camera regression checks
+
+Run `flutter test` for camera selection, profile and preview tests. For the
+sensor, display and MP4 angle checks, run these commands from the project root.
+
+```sh
+mkdir -p build/camera-tests
+javac -d build/camera-tests android/app/src/main/java/com/qroadscan/nazacam/CameraOrientation.java tools/CameraOrientationTest.java
+java -cp build/camera-tests com.qroadscan.nazacam.CameraOrientationTest
+```

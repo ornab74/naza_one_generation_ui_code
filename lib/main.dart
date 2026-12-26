@@ -21,7 +21,7 @@ import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 abstract final class App {
   static const name = 'Naza Cam';
-  static const version = '1.2.0';
+  static const version = '1.2.1';
 
   static const nativeChannel = 'naza.cam/native';
   static const eventChannel = 'naza.cam/events';
@@ -214,6 +214,11 @@ class VideoFormat {
 
   String get label => '$width × $height · $fps FPS';
 
+  bool get dualCompatible =>
+      math.max(width, height) <= 1280 &&
+      math.min(width, height) <= 720 &&
+      fps <= 30;
+
   Map<String, dynamic> toJson() => {
     'width': width,
     'height': height,
@@ -312,6 +317,7 @@ class CameraInput {
 
   final List<VideoFormat> formats;
   final List<String> concurrentWith;
+  final List<String> trialWith;
 
   const CameraInput({
     required this.id,
@@ -323,6 +329,7 @@ class CameraInput {
     required this.preview,
     required this.formats,
     this.concurrentWith = const [],
+    this.trialWith = const [],
   });
 
   factory CameraInput.fromJson(Map<String, dynamic> json) {
@@ -335,6 +342,9 @@ class CameraInput {
       recording: json['recordingSupported'] == true,
       preview: json['previewSupported'] == true,
       concurrentWith: (json['concurrentWith'] as List? ?? [])
+          .map((id) => id.toString())
+          .toList(),
+      trialWith: (json['trialWith'] as List? ?? [])
           .map((id) => id.toString())
           .toList(),
       formats: (json['formats'] as List? ?? [])
@@ -387,7 +397,7 @@ class CameraProfile {
     this.customBitrateKbps = 1800,
     this.rotation = 0,
     this.autoRotation = true,
-    this.mirrorHorizontal = true,
+    this.mirrorHorizontal = false,
     this.mirrorVertical = false,
     this.reconnect = true,
   });
@@ -402,7 +412,7 @@ class CameraProfile {
       rotation: asInt(json['rotation'], 0, 0, 270) ~/ 90 * 90,
       autoRotation: json['autoRotation'] == true ||
           (json['autoRotation'] == null && asInt(json['rotation'], 0) == 0),
-      mirrorHorizontal: json['mirrorHorizontal'] != false,
+      mirrorHorizontal: json['mirrorHorizontal'] == true,
       mirrorVertical: json['mirrorVertical'] == true,
       reconnect: json['reconnect'] != false,
     );
@@ -433,6 +443,7 @@ class CameraProfile {
 class Settings {
   final String? cameraId;
   final String? secondaryCameraId;
+  final bool tryUnlistedPair;
 
   final CaptureMode mode;
 
@@ -453,6 +464,7 @@ class Settings {
   const Settings({
     this.cameraId,
     this.secondaryCameraId,
+    this.tryUnlistedPair = false,
     this.mode = CaptureMode.recordOnly,
     this.storageBytes = 16 * App.gib,
     this.reserveBytes = 2 * App.gib,
@@ -471,6 +483,8 @@ class Settings {
     return Settings(
       cameraId: json['cameraId']?.toString(),
       secondaryCameraId: json['secondaryCameraId']?.toString(),
+      tryUnlistedPair: json['secondaryCameraId'] != null &&
+          json['tryUnlistedPair'] == true,
       mode: enumValue(CaptureMode.values, json['mode'], CaptureMode.recordOnly),
       storageBytes: asInt(
         json['storageBytes'],
@@ -499,6 +513,7 @@ class Settings {
   Map<String, dynamic> toJson() => {
     'cameraId': cameraId,
     'secondaryCameraId': secondaryCameraId,
+    'tryUnlistedPair': tryUnlistedPair,
     'mode': mode.name,
     'storageBytes': storageBytes,
     'reserveBytes': reserveBytes,
@@ -514,7 +529,12 @@ class Settings {
   };
 
   Settings patch(Map<String, dynamic> changes) {
-    return Settings.fromJson({...toJson(), ...changes});
+    return Settings.fromJson({
+      ...toJson(),
+      if (changes.containsKey('cameraId') || changes.containsKey('secondaryCameraId'))
+        'tryUnlistedPair': false,
+      ...changes,
+    });
   }
 }
 
@@ -775,6 +795,27 @@ class StorageStatus {
 // RECORDER
 // =============================================================================
 
+class PreviewFeed {
+  final String cameraId;
+  final int texture;
+  final int width;
+  final int height;
+  final int quarterTurns;
+  final bool mirrored;
+
+  PreviewFeed.fromJson(Map<String, dynamic> json)
+      : cameraId = json['cameraId']?.toString() ?? '',
+        texture = (json['texture'] as num).toInt(),
+        width = json['previewSwapDimensions'] == true
+            ? asInt(json['height'], 720, 1)
+            : asInt(json['width'], 1280, 1),
+        height = json['previewSwapDimensions'] == true
+            ? asInt(json['width'], 1280, 1)
+            : asInt(json['height'], 720, 1),
+        quarterTurns = asInt(json['previewOrientation'], 0, 0, 270) ~/ 90,
+        mirrored = json['previewMirrored'] == true;
+}
+
 class RecorderStatus {
   final RecorderState state;
 
@@ -789,7 +830,7 @@ class RecorderStatus {
 
   final double fps;
 
-  final int? texture;
+  final List<PreviewFeed> feeds;
   final int width;
   final int height;
   final int orientation;
@@ -811,7 +852,7 @@ class RecorderStatus {
     this.frames = 0,
     this.bytes = 0,
     this.fps = 0,
-    this.texture,
+    this.feeds = const [],
     this.width = 0,
     this.height = 0,
     this.orientation = 0,
@@ -824,6 +865,10 @@ class RecorderStatus {
   });
 
   factory RecorderStatus.fromJson(Map<String, dynamic> json) {
+    final streams = (json['streams'] as List? ?? [])
+        .whereType<Map>()
+        .map(asMap)
+        .toList();
     return RecorderStatus(
       state: enumValue(
         RecorderState.values,
@@ -837,16 +882,16 @@ class RecorderStatus {
       frames: asInt(json['frames'], 0),
       bytes: asInt(json['bytes'], 0),
       fps: asDouble(json['fps']) ?? 0,
-      texture: (json['texture'] as num?)?.toInt(),
+      feeds: (streams.isEmpty ? [json] : streams)
+          .where((stream) => stream['preview'] == true && stream['texture'] is num)
+          .map(PreviewFeed.fromJson)
+          .toList(),
       width: asInt(json['width'], 0),
       height: asInt(json['height'], 0),
       orientation: asInt(json['orientation'], 0, 0, 270),
       dual: json['dual'] == true,
       pendingSeals: asInt(json['pendingSeals'], 0),
-      streams: (json['streams'] as List? ?? [])
-          .whereType<Map>()
-          .map(asMap)
-          .toList(),
+      streams: streams,
       hardware: json['hardware'] == true,
       preview: json['preview'] == true,
       started: DateTime.tryParse(json['started']?.toString() ?? ''),
@@ -1196,13 +1241,26 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
 
   List<CameraInput> get concurrentCandidates {
     final selected = camera;
-    if (selected == null) return [];
-    return cameras
-        .where((item) =>
-            item.id != selected.id &&
-            item.recording &&
-            selected.concurrentWith.contains(item.id))
-        .toList();
+    bool eligible(CameraInput input) => input.connected &&
+        input.recording && input.formats.any((f) => f.dualCompatible);
+    if (selected == null || !eligible(selected)) return [];
+    final others = cameras.where((c) => c.id != selected.id && eligible(c));
+    return [
+      ...others.where((c) => selected.concurrentWith.contains(c.id)),
+      ...others.where((c) => isTrial(c.id)),
+    ];
+  }
+
+  bool isTrial(String? id) {
+    final selected = camera;
+    return id != null && selected != null &&
+        !selected.concurrentWith.contains(id) && selected.trialWith.contains(id);
+  }
+
+  bool get secondAvailable {
+    final id = settings.secondaryCameraId;
+    return concurrentCandidates.any((c) => c.id == id) &&
+        (!isTrial(id) || settings.tryUnlistedPair);
   }
 
   void refresh() {
@@ -1256,25 +1314,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
         await saveSettings();
       }
 
-      cameras = await native.cameras();
-
-      for (final camera in cameras) {
-        final saved = await vault.read('camera', camera.id);
-
-        profiles[camera.id] = saved == null
-            ? CameraProfile(cameraId: camera.id)
-            : CameraProfile.fromJson(saved);
-      }
-
-      if (settings.cameraId == null && cameras.isNotEmpty) {
-        final rear = cameras.where((e) => e.rearFacing && e.recording);
-
-        settings = settings.patch({
-          'cameraId': rear.isNotEmpty ? rear.first.id : cameras.first.id,
-        });
-
-        await saveSettings();
-      }
+      await refreshCameras();
 
       recorder = await native.status();
       telemetry = await native.telemetry();
@@ -1336,18 +1376,28 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  Future<void> refreshCameras() async {
+    cameras = await native.cameras();
+    for (final input in cameras) {
+      if (profiles.containsKey(input.id)) continue;
+      final saved = await vault.read('camera', input.id);
+      profiles[input.id] = saved == null
+          ? CameraProfile(cameraId: input.id)
+          : CameraProfile.fromJson(saved);
+    }
+    if (settings.cameraId == null && cameras.isNotEmpty) {
+      final rear = cameras.where((e) => e.rearFacing && e.recording);
+      settings = settings.patch({
+        'cameraId': rear.isNotEmpty ? rear.first.id : cameras.first.id,
+      });
+      await saveSettings();
+    }
+  }
+
   Future<void> scan() {
     return operation(() async {
       await permissions.camera();
-
-      cameras = await native.cameras();
-
-      for (final camera in cameras) {
-        profiles.putIfAbsent(
-          camera.id,
-          () => CameraProfile(cameraId: camera.id),
-        );
-      }
+      await refreshCameras();
     });
   }
 
@@ -1358,10 +1408,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     bool dual,
   ) {
     final candidates = dual
-        ? selected.formats.where((format) =>
-            math.max(format.width, format.height) <= 1280 &&
-            math.min(format.width, format.height) <= 720 &&
-            format.fps <= 30).toList()
+        ? selected.formats.where((f) => f.dualCompatible).toList()
         : selected.formats;
     final requiresPreview = mode != CaptureMode.recordOnly;
     VideoFormat? format;
@@ -1378,6 +1425,14 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       target = const VideoFormat(1280, 720, 25);
     }
     format ??= chooseCameraFormat(candidates, target, mode);
+    final selectedPixels = format.width * format.height;
+    final fallback = dual
+        ? chooseCameraFormat(
+            candidates.where((f) => f.width * f.height <= selectedPixels).toList(),
+            const VideoFormat(640, 480, 20),
+            mode,
+          )
+        : null;
     final bitrate = selectedProfile.quality == Quality.custom
         ? selectedProfile.customBitrateKbps * 1000
         : null;
@@ -1387,6 +1442,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       'codec': selectedProfile.codec.name,
       'quality': selectedProfile.quality.name,
       'format': format.toJson(),
+      'fallbackFormat': ?fallback?.toJson(),
       'hevcBitrate': bitrate ?? preset?.hevcBitrate ?? 1800000,
       'avcBitrate': bitrate ?? preset?.avcBitrate ?? 3000000,
       'rotation': selectedProfile.rotation,
@@ -1410,22 +1466,27 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       if (settings.mode == CaptureMode.previewOnly) {
         throw StateError('Choose a recording mode for two cameras.');
       }
-      final matches = concurrentCandidates.where((c) => c.id == secondaryId);
-      if (matches.isEmpty) {
+      if (!secondAvailable) {
         throw StateError(
-          'The second camera is unavailable or not a supported concurrent pair.',
+          'Rescan and select the second camera again, or turn it off.',
         );
       }
-      final secondary = matches.first;
+      final secondary = concurrentCandidates.firstWhere((c) => c.id == secondaryId);
       final secondaryProfile = profiles[secondary.id] ??
           CameraProfile(cameraId: secondary.id);
+      final canPreviewBoth = settings.mode == CaptureMode.recordAndPreview &&
+          secondary.formats.any((f) => f.dualCompatible && f.previewSupported);
       second = cameraConfiguration(
-        secondary, secondaryProfile, CaptureMode.recordOnly, true,
+        secondary,
+        secondaryProfile,
+        canPreviewBoth ? CaptureMode.recordAndPreview : CaptureMode.recordOnly,
+        true,
       );
     }
     return {
       ...cameraConfiguration(selected, selectedProfile, settings.mode, dual),
       'secondary': ?second,
+      if (dual) 'tryUnlistedPair': settings.tryUnlistedPair && isTrial(secondaryId),
       'segmentSeconds': settings.segmentSeconds,
       'storageBytes': settings.storageBytes,
       'reserveBytes': settings.reserveBytes,
@@ -1448,6 +1509,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
 
       await permissions.camera();
       await permissions.notification();
+      await refreshCameras();
 
       if (settings.audio) {
         if (!audioSupported) {
@@ -1940,9 +2002,8 @@ class DrivePage extends StatelessWidget {
   const DrivePage({super.key, required this.controller});
 
   Widget preview() {
-    final texture = controller.recorder.texture;
-
-    if (texture == null || !controller.recorder.preview) {
+    final feeds = controller.recorder.feeds;
+    if (feeds.isEmpty) {
       return const Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1957,26 +2018,32 @@ class DrivePage extends StatelessWidget {
         ),
       );
     }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final feed in feeds)
+          Expanded(
+            child: feedView(feed, controller.profiles[feed.cameraId]),
+          ),
+      ],
+    );
+  }
 
-    final profile = controller.profile;
-    final recorder = controller.recorder;
-    final width = recorder.width > 0 ? recorder.width : 1280;
-    final height = recorder.height > 0 ? recorder.height : 720;
+  Widget feedView(PreviewFeed feed, CameraProfile? profile) {
+    // Camera2 mirrors front textures. Apply the user's horizontal and vertical
+    // preferences in screen coordinates, after correcting the texture angle.
+    final flipX = feed.mirrored != (profile?.mirrorHorizontal ?? false);
     return FittedBox(
       fit: BoxFit.contain,
-      child: RotatedBox(
-        quarterTurns: recorder.orientation ~/ 90,
-        child: SizedBox(
-          width: width.toDouble(),
-          height: height.toDouble(),
-          child: Transform(
-            alignment: Alignment.center,
-            transform: Matrix4.diagonal3Values(
-              profile?.mirrorHorizontal == true ? -1 : 1,
-              profile?.mirrorVertical == true ? -1 : 1,
-              1,
-            ),
-            child: Texture(textureId: texture, filterQuality: FilterQuality.low),
+      child: Transform.flip(
+        flipX: flipX,
+        flipY: profile?.mirrorVertical ?? false,
+        child: RotatedBox(
+          quarterTurns: feed.quarterTurns,
+          child: SizedBox(
+            width: feed.width.toDouble(),
+            height: feed.height.toDouble(),
+            child: Texture(textureId: feed.texture, filterQuality: FilterQuality.low),
           ),
         ),
       ),
@@ -2033,7 +2100,9 @@ class DrivePage extends StatelessWidget {
                   r.active
                       ? 'STOP'
                       : controller.settings.secondaryCameraId != null
-                      ? 'START BOTH CAMERAS'
+                      ? controller.isTrial(controller.settings.secondaryCameraId)
+                          ? 'TRY DUAL'
+                          : 'START BOTH CAMERAS'
                       : 'START RECORDING',
                 ),
               ),
@@ -2054,6 +2123,13 @@ class DrivePage extends StatelessWidget {
             padding: const EdgeInsets.only(bottom: 10),
             child: Text('Encrypting and sealing ${r.pendingSeals} segment(s)…'),
           ),
+        if (r.state == RecorderState.failed && controller.settings.secondaryCameraId != null)
+          TextButton(
+            onPressed: controller.busy
+                ? null
+                : () => controller.updateSettings({'secondaryCameraId': null}),
+            child: const Text('Switch back to one camera'),
+          ),
         if (r.dual)
           for (final stream in r.streams)
             Padding(
@@ -2063,7 +2139,8 @@ class DrivePage extends StatelessWidget {
                   '${stream['role']} · camera ${stream['cameraId']} · '
                   '${stream['width']} × ${stream['height']} · '
                   '${asDouble(stream['fps'])?.toStringAsFixed(1) ?? '0'} FPS · '
-                  '${asInt(stream['frames'], 0)} frames',
+                  '${asInt(stream['frames'], 0)} frames'
+                  '${r.preview && stream['preview'] != true ? ' · recording only' : ''}',
                 ),
               ),
             ),
@@ -2130,6 +2207,10 @@ class CamerasPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final candidates = controller.concurrentCandidates;
+    final secondId = controller.settings.secondaryCameraId;
+    final available = controller.secondAvailable;
+    final hasTrial = candidates.any((c) => controller.isTrial(c.id));
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -2160,11 +2241,9 @@ class CamerasPage extends StatelessWidget {
               DropdownButtonFormField<String>(
                 key: ValueKey(
                   '${controller.settings.cameraId}:'
-                  '${controller.settings.secondaryCameraId}',
+                  '$secondId:$available',
                 ),
-                initialValue: controller.concurrentCandidates.any(
-                  (c) => c.id == controller.settings.secondaryCameraId,
-                ) ? controller.settings.secondaryCameraId! : '',
+                initialValue: available ? secondId : '',
                 isExpanded: true,
                 decoration: const InputDecoration(labelText: 'Second camera'),
                 items: [
@@ -2172,30 +2251,33 @@ class CamerasPage extends StatelessWidget {
                     value: '',
                     child: Text('Off — single camera'),
                   ),
-                  ...controller.concurrentCandidates.map(
-                    (c) => DropdownMenuItem(value: c.id, child: Text(c.name)),
-                  ),
+                  for (final c in candidates)
+                    DropdownMenuItem(
+                      value: c.id,
+                      child: Text(controller.isTrial(c.id) ? 'Try dual · ${c.name}' : c.name),
+                    ),
                 ],
                 onChanged: controller.recorder.active
                     ? null
                     : (value) => controller.updateSettings({
                         'secondaryCameraId': value == '' ? null : value,
+                        'tryUnlistedPair': controller.isTrial(value),
                       }),
               ),
               const SizedBox(height: 8),
               Text(
-                controller.concurrentCandidates.isEmpty
-                    ? 'No supported concurrent pair reported by Android. '
-                      'Select another primary camera or rescan.'
-                    : 'Both cameras use independent encoders and encrypted '
-                      'segments. Dual mode uses up to 720p per camera; '
-                      'live preview is the primary camera only.',
+                candidates.isEmpty
+                    ? 'No second camera with compatible video formats found. '
+                      'Choose a different primary camera or tap refresh to rescan.'
+                    : hasTrial
+                    ? 'Android does not list pairs marked “Try dual”. '
+                      'Start on Drive to try both cameras at lower resolution. '
+                      'If Android blocks simultaneous use, capture stops.'
+                    : 'Dual mode records two clips at up to 720p per camera. '
+                      'Record + display shows both feeds when available.',
                 style: const TextStyle(color: ColorsX.muted),
               ),
-              if (controller.settings.secondaryCameraId != null &&
-                  !controller.concurrentCandidates.any(
-                    (c) => c.id == controller.settings.secondaryCameraId,
-                  ))
+              if (secondId != null && !available)
                 TextButton(
                   onPressed: controller.recorder.active
                       ? null
@@ -2266,7 +2348,7 @@ class CamerasPage extends StatelessWidget {
                     children: [
                       Expanded(
                         child: OutlinedButton(
-                          onPressed: controller.recorder.active
+                          onPressed: controller.recorder.active || selected
                               ? null
                               : () {
                                   controller.updateSettings({
@@ -2873,7 +2955,7 @@ class SettingsPage extends StatelessWidget {
                   ),
                   DropdownMenuItem(
                     value: CaptureMode.recordAndPreview,
-                    child: Text('Record + primary camera display'),
+                    child: Text('Record + display'),
                   ),
                   DropdownMenuItem(
                     value: CaptureMode.previewOnly,
