@@ -125,10 +125,14 @@ extension MileageOperations on DriveController {
     mileage.polling = true;
     try {
       final next = await native.call('mileageStatus');
-      if (mileage.disposed || (busy && initialized && mileage.live.isNotEmpty)) return;
+      if (mileage.disposed || (busy && initialized && mileage.live.isNotEmpty)) {
+        return;
+      }
       final ended = mileage.running && next['active'] != true && next['starting'] != true;
       mileage.live = next;
-      if (ended && page == Page.mileage) mileage.trips = await native.list('trips');
+      if (ended && page == Page.mileage) {
+        mileage.trips = await native.list('trips');
+      }
       if (!mileage.disposed) refresh();
     } catch (e) {
       if (!mileage.disposed) {
@@ -290,7 +294,9 @@ class MileagePage extends StatelessWidget {
           ],
         ),
       );
-      if (confirmed == true) await controller.tripAction('delete', {'id': values['id']});
+      if (confirmed == true) {
+        await controller.tripAction('delete', {'id': values['id']});
+      }
     } else if (action == 'save') {
       if (config) {
         controller.mileage.year = null;
@@ -370,7 +376,9 @@ class MileagePage extends StatelessWidget {
             decoration: const InputDecoration(labelText: 'Automatic tracking'),
             items: [for (final e in mileageModes.entries) DropdownMenuItem(value: e.key, child: Text(e.value))],
             onChanged: locked ? null : (value) {
-              if (value != null) c.updateSettings({'mileage': {...prefs.toJson(), 'mode': value}});
+              if (value != null) {
+                c.updateSettings({'mileage': {...prefs.toJson(), 'mode': value}});
+              }
             },
           ),
           const SizedBox(height: 8),
