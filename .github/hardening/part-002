@@ -1,0 +1,220 @@
+                result.add(decode(cursor.getString(0), cursor.getBlob(1), cursor.getBlob(2)))
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun delete(id: String) {
+        require(validRecordId(id)) { "Invalid recording id" }
+        writableDatabase.delete("records", "id = ?", arrayOf(id))
+    }
+}
+
+private class HardenedStorage(
+    context: Context,
+    private val index: HardenedIndex,
+) {
+    val root: File = File(context.filesDir, "recordings").apply {
+        check(exists() || mkdirs()) { "Unable to create recording directory" }
+    }.canonicalFile
+
+    var maximumBytes: Long = 16L * HardenedContract.gib
+    var reserveBytes: Long = 2L * HardenedContract.gib
+    var retentionHours: Long = 72L
+    var adaptiveRetention: Boolean = true
+
+    private val records = LinkedHashMap<String, HardenedRecord>()
+    private var indexedBytes = 0L
+    private var protectedBytes = 0L
+    private var activeBytes = 0L
+    private var activeFileName: String? = null
+    private var orphanBytes = 0L
+    private var validCount = 0
+    private var lastReconcileMs = 0L
+
+    init {
+        for (record in index.list(newestFirst = false)) {
+            records[record.id] = record
+        }
+        reconcile(force = true)
+    }
+
+    private fun fileFor(record: HardenedRecord): File {
+        require(!record.fileName.contains('/') && !record.fileName.contains('\\')) {
+            "Invalid recording filename"
+        }
+        val file = File(root, record.fileName).canonicalFile
+        require(file.path.startsWith(root.path + File.separator)) {
+            "Recording path escaped application storage"
+        }
+        return file
+    }
+
+    private fun fileForName(fileName: String): File {
+        require(fileName.isNotBlank() && !fileName.contains('/') && !fileName.contains('\\')) {
+            "Invalid recording filename"
+        }
+        val file = File(root, fileName).canonicalFile
+        require(file.path.startsWith(root.path + File.separator)) {
+            "Recording path escaped application storage"
+        }
+        return file
+    }
+
+    fun freeBytes(): Long = StatFs(root.absolutePath).availableBytes
+    fun totalBytes(): Long = StatFs(root.absolutePath).totalBytes
+
+    @Synchronized
+    private fun reconcile(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastReconcileMs < 5 * 60 * 1000L) return
+
+        var newIndexedBytes = 0L
+        var newProtectedBytes = 0L
+        var newValidCount = 0
+        val missing = ArrayList<String>()
+        val indexedNames = HashSet<String>()
+
+        for ((id, record) in records) {
+            val file = fileFor(record)
+            if (!file.isFile) {
+                missing.add(id)
+                continue
+            }
+            val size = file.length()
+            indexedNames.add(record.fileName)
+            newIndexedBytes += size
+            if (record.protected) newProtectedBytes += size
+            newValidCount++
+        }
+
+        for (id in missing) {
+            index.delete(id)
+            records.remove(id)
+        }
+
+        val activeName = activeFileName
+        var newOrphanBytes = 0L
+        root.listFiles()?.forEach { file ->
+            if (!file.isFile || file.name in indexedNames || file.name == activeName) return@forEach
+            if (file.length() == 0L && file.name.endsWith(".partial")) {
+                file.delete()
+            } else {
+                newOrphanBytes += file.length()
+            }
+        }
+
+        indexedBytes = newIndexedBytes
+        protectedBytes = newProtectedBytes
+        validCount = newValidCount
+        orphanBytes = newOrphanBytes
+        lastReconcileMs = now
+    }
+
+    @Synchronized
+    fun beginActive(fileName: String) {
+        check(activeFileName == null) { "A recording segment is already active" }
+        fileForName(fileName)
+        activeFileName = fileName
+        activeBytes = 0L
+    }
+
+    @Synchronized
+    fun updateActiveBytes(bytes: Long) {
+        activeBytes = max(0L, bytes)
+    }
+
+    @Synchronized
+    fun endActive(preserveAsOrphan: Boolean) {
+        val name = activeFileName
+        if (preserveAsOrphan && name != null) {
+            val file = fileForName(name)
+            if (file.isFile) orphanBytes += file.length()
+        }
+        activeFileName = null
+        activeBytes = 0L
+    }
+
+    @Synchronized
+    fun noteOrphan(file: File) {
+        val safe = fileForName(file.name)
+        if (safe.isFile) orphanBytes += safe.length()
+    }
+
+    private fun reclaimableOrphanFiles(): List<File> {
+        val indexedNames = records.values.mapTo(HashSet()) { it.fileName }
+        val activeName = activeFileName
+        return root.listFiles()
+            ?.asSequence()
+            ?.filter { file ->
+                file.isFile &&
+                    file.name != activeName &&
+                    file.name !in indexedNames &&
+                    (file.name.endsWith(".partial") ||
+                        file.name.endsWith(".orphan") ||
+                        file.name.endsWith(".mp4"))
+            }
+            ?.sortedBy(File::lastModified)
+            ?.toList()
+            ?: emptyList()
+    }
+
+    @Synchronized
+    fun register(record: HardenedRecord) {
+        check(record.id !in records) { "Recording already indexed" }
+        val file = fileFor(record)
+        check(file.isFile) { "Final recording file is missing" }
+        index.save(record)
+        records[record.id] = record
+        val size = file.length()
+        indexedBytes += size
+        if (record.protected) protectedBytes += size
+        validCount++
+    }
+
+    @Synchronized
+    fun list(newestFirst: Boolean = true): List<HardenedRecord> {
+        val values = records.values.toList()
+        return if (newestFirst) values.asReversed() else values
+    }
+
+    @Synchronized
+    fun latest(): HardenedRecord? = records.values.lastOrNull()
+
+    @Synchronized
+    fun maintain(anticipatedBytes: Long = 0L): Boolean {
+        require(anticipatedBytes >= 0L)
+        reconcile()
+        val cutoff = Instant.now().minusSeconds(retentionHours * 3600L)
+        var available = freeBytes()
+
+        for (record in records.values.toList()) {
+            if (record.protected) continue
+            val expired = try {
+                Instant.parse(record.ended).isBefore(cutoff)
+            } catch (_: Exception) {
+                false
+            }
+            val total = indexedBytes + activeBytes + orphanBytes + anticipatedBytes
+            val overBudget = total > maximumBytes
+            val belowReserve = available - anticipatedBytes < reserveBytes
+            if (!expired && !overBudget && !(adaptiveRetention && belowReserve)) continue
+
+            deleteInternal(record)
+            available = freeBytes()
+        }
+
+        val cutoffMillis = cutoff.toEpochMilli()
+        for (file in reclaimableOrphanFiles()) {
+            val total = indexedBytes + activeBytes + orphanBytes + anticipatedBytes
+            val expired = file.lastModified() in 1L until cutoffMillis
+            val overBudget = total > maximumBytes
+            val belowReserve = available - anticipatedBytes < reserveBytes
+            if (!expired && !overBudget && !(adaptiveRetention && belowReserve)) continue
+
+            val size = file.length()
+            if (file.delete()) {
+                orphanBytes = max(0L, orphanBytes - size)
+                available = freeBytes()
+            }

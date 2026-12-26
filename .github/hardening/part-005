@@ -1,0 +1,220 @@
+            storage.register(record)
+        } catch (exception: Exception) {
+            val orphan = File(storage.root, "$segmentId.orphan")
+            if (destination.renameTo(orphan)) {
+                storage.noteOrphan(orphan)
+            } else {
+                storage.noteOrphan(destination)
+            }
+            throw exception
+        }
+        onFinalized(record)
+    }
+}
+
+private data class HardenedCaptureConfig(
+    val cameraId: String,
+    val mode: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val autoReconnect: Boolean,
+    val thermalProtection: Boolean,
+    val adaptiveQuality: Boolean,
+)
+
+private class HardenedEngine(private val context: Context) {
+    private val workerThread = HandlerThread("NazaCamEngineV2").apply { start() }
+    val handler = Handler(workerThread.looper)
+    private val main = Handler(Looper.getMainLooper())
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val keyVault by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        HardenedKeyVault(context).also { it.initialize() }
+    }
+    private val index by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        HardenedIndex(context, keyVault)
+    }
+    private val storage by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        HardenedStorage(context, index)
+    }
+    private val running = AtomicBoolean(false)
+
+    private var eventSink: EventChannel.EventSink? = null
+    private var textureRegistry: TextureRegistry? = null
+    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
+    private var previewSurface: Surface? = null
+    private var camera: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var encoder: MediaCodec? = null
+    private var encoderSurface: Surface? = null
+    private var encoderChoice: HardenedEncoderChoice? = null
+    private var writer: HardenedSegmentWriter? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var captureConfig: HardenedCaptureConfig? = null
+    private var generation = 0L
+    private var openAttempt = 0L
+    private var reconnectAttempts = 0
+    private var reconnectRunnable: Runnable? = null
+    private var startupTimeoutRunnable: Runnable? = null
+    private var state = "idle"
+    private var error: String? = null
+    private var started: String? = null
+    private var frames = 0L
+    private var bytesWritten = 0L
+    private var measuredFps = 0.0
+    private var previousFrames = 0L
+    private var previousFrameTime = 0L
+    private var currentBitrate = 0
+    private var bitrateReduced = false
+
+    private fun <T> onUiThreadBlocking(operation: () -> T): T {
+        if (Looper.myLooper() == Looper.getMainLooper()) return operation()
+        val latch = CountDownLatch(1)
+        var value: T? = null
+        var failure: Throwable? = null
+        main.post {
+            try {
+                value = operation()
+            } catch (throwable: Throwable) {
+                failure = throwable
+            } finally {
+                latch.countDown()
+            }
+        }
+        check(latch.await(10, TimeUnit.SECONDS)) { "Timed out waiting for Android UI thread" }
+        failure?.let { throw IllegalStateException("Android UI-thread operation failed", it) }
+        @Suppress("UNCHECKED_CAST")
+        return value as T
+    }
+
+    fun setTextureRegistry(value: TextureRegistry?) {
+        handler.post { textureRegistry = value }
+    }
+
+    fun setEventSink(value: EventChannel.EventSink?) {
+        handler.post {
+            eventSink = value
+            if (value != null) emit("recorder", status())
+        }
+    }
+
+    fun detachFlutter() {
+        handler.post {
+            eventSink = null
+            textureRegistry = null
+            if (running.get() && textureEntry != null) {
+                fail("Flutter preview host detached")
+            }
+        }
+    }
+
+    private fun emit(type: String, data: Map<String, Any?>) {
+        main.post {
+            eventSink?.success(mapOf("type" to type, "data" to data))
+        }
+    }
+
+    fun initialize(): Map<String, Any> {
+        storage.status()
+        return mapOf(
+            "protocol" to HardenedContract.protocol,
+            "networkInputs" to false,
+            "audioSupported" to false,
+            "gpsSupported" to false,
+        )
+    }
+
+    fun cameras(): List<Map<String, Any?>> = HardenedCameraDiscovery(context).discover()
+
+    fun status(): Map<String, Any?> = mapOf(
+        "state" to state,
+        "encoder" to encoderChoice?.name,
+        "error" to error,
+        "codec" to when (encoderChoice?.mime) {
+            HardenedContract.mimeHevc -> "hevc"
+            HardenedContract.mimeAvc -> "avc"
+            else -> "automatic"
+        },
+        "bitrate" to currentBitrate,
+        "frames" to frames,
+        "bytes" to bytesWritten,
+        "fps" to measuredFps,
+        "texture" to textureEntry?.id(),
+        "hardware" to (encoderChoice != null),
+        "preview" to (textureEntry != null),
+        "started" to started,
+    )
+
+    fun telemetry(): Map<String, Any?> {
+        val activity = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo()
+        activity.getMemoryInfo(memory)
+        val thermal = if (Build.VERSION.SDK_INT >= 29) {
+            val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            when (power.currentThermalStatus) {
+                PowerManager.THERMAL_STATUS_NONE -> "normal"
+                PowerManager.THERMAL_STATUS_LIGHT,
+                PowerManager.THERMAL_STATUS_MODERATE -> "warm"
+                PowerManager.THERMAL_STATUS_SEVERE -> "hot"
+                PowerManager.THERMAL_STATUS_CRITICAL,
+                PowerManager.THERMAL_STATUS_EMERGENCY,
+                PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
+                else -> "unknown"
+            }
+        } else {
+            "unknown"
+        }
+        return mapOf(
+            "freeBytes" to storage.freeBytes(),
+            "totalBytes" to storage.totalBytes(),
+            "availableRam" to memory.availMem,
+            "totalRam" to memory.totalMem,
+            "cpu" to null,
+            "temperature" to null,
+            "thermal" to thermal,
+        )
+    }
+
+    fun storageStatus(): Map<String, Any> = storage.status()
+
+    private fun configureStorage(args: Map<*, *>) {
+        storage.maximumBytes = args.longValue(
+            "storageBytes",
+            16L * HardenedContract.gib,
+            512L * HardenedContract.mib,
+            2048L * HardenedContract.gib,
+        )
+        storage.reserveBytes = args.longValue(
+            "reserveBytes",
+            2L * HardenedContract.gib,
+            256L * HardenedContract.mib,
+            128L * HardenedContract.gib,
+        )
+        storage.retentionHours = args.longValue("retentionHours", 72L, 1L, 720L)
+        storage.adaptiveRetention = args.boolValue("adaptiveRetention", true)
+    }
+
+    private fun validateCameraFormat(
+        cameraId: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        record: Boolean,
+        preview: Boolean,
+    ) {
+        val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: error("Camera has no stream configuration map")
+        if (record) {
+            val recordSizes: Set<Size> =
+                map.getOutputSizes(MediaCodec::class.java)?.toSet() ?: emptySet()
+            check(Size(width, height) in recordSizes) {
+                "Camera does not support ${width}x$height recording output"
+            }
+        }
+        val selectedSize = Size(width, height)
+        var limitingDuration = 0L
+        if (record) {
+            limitingDuration = max(
+                limitingDuration,
+                try {

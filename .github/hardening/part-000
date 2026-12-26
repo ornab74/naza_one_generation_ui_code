@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PROJECT="${1:-$HOME/naza_dashcam/naza_dashcam}"
+START_HEAD=""
+
+on_error() {
+  code=$?
+  echo
+  echo "ERROR: hardening stopped at line ${BASH_LINENO[0]} (exit $code)." >&2
+  if [ -d "$PROJECT/.git" ]; then
+    cd "$PROJECT"
+    git reset --hard "${START_HEAD:-HEAD}" >/dev/null 2>&1 || true
+    git clean -fd >/dev/null 2>&1 || true
+  fi
+  echo "The repository was restored to its pre-run committed state." >&2
+  echo "Your terminal remains open." >&2
+  exit "$code"
+}
+trap on_error ERR
+
+cd "$PROJECT"
+echo "=== NAZA CAM FULL HARDENING AUDIT ==="
+echo "Project: $PWD"
+
+test "$(git branch --show-current)" = "naza-dashcam" || {
+  echo "ERROR: switch to the naza-dashcam branch first." >&2
+  exit 1
+}
+test -z "$(git status --porcelain)" || {
+  echo "ERROR: working tree is not clean; commit or stash local changes first." >&2
+  git status --short
+  exit 1
+}
+git pull --ff-only
+START_HEAD="$(git rev-parse HEAD)"
+grep -q 'com.qroadscan.nazacam' android/app/build.gradle.kts
+test -f lib/main.dart
+test -f android/app/src/main/kotlin/com/qroadscan/nazacam/MainActivity.kt
+
+NEW_VERSION=$(python3 - <<'PY_VERSION'
+from pathlib import Path
+import re
+p = Path('pubspec.yaml')
+s = p.read_text(encoding='utf-8')
+m = re.search(r'^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$', s, re.M)
+if not m:
+    raise SystemExit('ERROR: pubspec version not found')
+major, minor, patch, build = map(int, m.groups())
+patch += 1
+build += 1
+new_full = f'{major}.{minor}.{patch}+{build}'
+s = s[:m.start()] + f'version: {new_full}' + s[m.end():]
+s, count = re.subn(
+    r'^  ffmpeg_kit_flutter_new(?:_min)?:[^\n]+$',
+    '  ffmpeg_kit_flutter_new_min: 5.0.2',
+    s,
+    count=1,
+    flags=re.M,
+)
+if count != 1:
+    raise SystemExit('ERROR: FFmpeg package declaration not found')
+s, secure_count = re.subn(
+    r'^  flutter_secure_storage:[^\n]+$',
+    '  flutter_secure_storage: ^10.3.4',
+    s,
+    count=1,
+    flags=re.M,
+)
+if secure_count != 1:
+    raise SystemExit('ERROR: flutter_secure_storage declaration not found')
+p.write_text(s, encoding='utf-8')
+print(new_full)
+PY_VERSION
+)
+export NAZA_APP_VERSION="${NEW_VERSION%%+*}"
+echo "Version: $NEW_VERSION"
+
+cat > android/app/src/main/kotlin/com/qroadscan/nazacam/MainActivity.kt <<'KOTLIN_NATIVE'
+package com.qroadscan.nazacam
+
+import android.Manifest
+import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
+import android.database.sqlite.SQLiteOpenHelper
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.SystemClock
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import android.view.WindowManager
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.max
+import kotlin.math.min
+
+private object HardenedContract {
+    const val protocol = 1
+    const val methods = "naza.cam/native"
+    const val events = "naza.cam/events"
+    const val notificationChannel = "naza_cam_recording"
+    const val notificationId = 7401
+    const val actionStop = "com.qroadscan.nazacam.STOP_RECORDING"
+    const val databaseName = "naza_cam_recordings.sqlite3"
+    const val keyAlias = "naza_cam_native_metadata_key_v1"
+    const val mimeHevc = "video/hevc"
+    const val mimeAvc = "video/avc"
+    const val mib = 1024L * 1024L
+    const val gib = 1024L * mib
+    const val monitorMs = 5000L
+    const val maxRecords = 100000
+    const val maxMetadataBytes = 64 * 1024
+    const val logTag = "NazaCam"
+}
+
+private fun utcNow(): String = Instant.now().toString()
+private fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
+
+private fun Map<*, *>.stringValue(key: String, fallback: String = ""): String =
+    this[key]?.toString() ?: fallback
+
+private fun Map<*, *>.boolValue(key: String, fallback: Boolean = false): Boolean =
+    this[key] as? Boolean ?: fallback
+
+private fun Map<*, *>.intValue(key: String, fallback: Int, minimum: Int, maximum: Int): Int =
+    ((this[key] as? Number)?.toInt() ?: fallback).coerceIn(minimum, maximum)
+
+private fun Map<*, *>.longValue(key: String, fallback: Long, minimum: Long, maximum: Long): Long =
+    ((this[key] as? Number)?.toLong() ?: fallback).coerceIn(minimum, maximum)
+
+private fun Map<*, *>.mapValue(key: String): Map<*, *> =
+    this[key] as? Map<*, *> ?: emptyMap<String, Any>()
+
+private fun validRecordId(value: String): Boolean =
+    value.length in 1..64 && value.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+
+private class HardenedKeyVault(private val context: Context) {
+    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    fun initialize() {
+        key()
+    }
+
+    @Synchronized
+    private fun key(): SecretKey {
+        val existing = keyStore.getKey(HardenedContract.keyAlias, null)
+        if (existing is SecretKey) return existing
+
+        check(!databaseContainsEncryptedRows()) {
+            "Encrypted recording index exists but its Android Keystore key is unavailable"
+        }
+
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore",
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                HardenedContract.keyAlias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .setUserAuthenticationRequired(false)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    private fun databaseContainsEncryptedRows(): Boolean {

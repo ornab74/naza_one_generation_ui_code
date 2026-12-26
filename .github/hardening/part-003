@@ -1,0 +1,220 @@
+        }
+
+        val total = indexedBytes + activeBytes + orphanBytes + anticipatedBytes
+        return available - anticipatedBytes >= reserveBytes && total <= maximumBytes
+    }
+
+    @Synchronized
+    fun status(): Map<String, Any> {
+        reconcile()
+        val free = freeBytes()
+        val pressure = when {
+            free < 256L * HardenedContract.mib -> "critical"
+            free < reserveBytes -> "severe"
+            free < reserveBytes + 512L * HardenedContract.mib -> "elevated"
+            else -> "normal"
+        }
+        return mapOf(
+            "recordingBytes" to (indexedBytes + activeBytes + orphanBytes),
+            "protectedBytes" to protectedBytes,
+            "freeBytes" to free,
+            "segmentCount" to validCount,
+            "pressure" to pressure,
+        )
+    }
+
+    @Synchronized
+    fun setProtected(id: String, value: Boolean) {
+        val record = records[id] ?: error("Recording unavailable")
+        if (record.protected == value) return
+        val updated = record.copy(protected = value)
+        index.save(updated)
+        records[id] = updated
+        val size = fileFor(record).takeIf { it.isFile }?.length() ?: 0L
+        protectedBytes = if (value) protectedBytes + size else max(0L, protectedBytes - size)
+    }
+
+    @Synchronized
+    fun setVerified(id: String) {
+        val record = records[id] ?: error("Recording unavailable")
+        if (record.verified) return
+        val updated = record.copy(verified = true)
+        index.save(updated)
+        records[id] = updated
+    }
+
+    private fun deleteInternal(record: HardenedRecord) {
+        val file = fileFor(record)
+        val size = if (file.isFile) file.length() else 0L
+        check(!file.exists() || file.delete()) { "Unable to delete recording" }
+        index.delete(record.id)
+        records.remove(record.id)
+        indexedBytes = max(0L, indexedBytes - size)
+        if (record.protected) protectedBytes = max(0L, protectedBytes - size)
+        validCount = max(0, validCount - 1)
+    }
+
+    @Synchronized
+    fun delete(id: String) {
+        val record = records[id] ?: return
+        check(!record.protected) { "Protected recording" }
+        deleteInternal(record)
+    }
+
+    @Synchronized
+    fun path(id: String): String {
+        val record = records[id] ?: error("Recording unavailable")
+        val file = fileFor(record)
+        check(file.isFile) { "Recording file is missing" }
+        return file.absolutePath
+    }
+}
+
+private class HardenedCameraDiscovery(context: Context) {
+    private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+    fun discover(): List<Map<String, Any?>> {
+        val output = ArrayList<Map<String, Any?>>()
+        for (cameraId in manager.cameraIdList) {
+            try {
+                val characteristics = manager.getCameraCharacteristics(cameraId)
+                val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
+                val streamMap = characteristics.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP,
+                ) ?: continue
+                val aeRanges = characteristics.get(
+                    CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                ) ?: emptyArray()
+                val sizes = streamMap.getOutputSizes(MediaCodec::class.java) ?: emptyArray<Size>()
+                val previewSizes = streamMap
+                    .getOutputSizes(android.graphics.SurfaceTexture::class.java)
+                    ?.toSet()
+                    ?: emptySet()
+                val formats = LinkedHashMap<String, Map<String, Any>>()
+                for (size in sizes
+                    .asSequence()
+                    .filter { it.width in 160..3840 && it.height in 120..2160 }
+                    .sortedBy { it.width.toLong() * it.height.toLong() }
+                    .take(96)
+                ) {
+                    val recordDuration = try {
+                        streamMap.getOutputMinFrameDuration(MediaCodec::class.java, size)
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    val previewDuration = if (size in previewSizes) {
+                        try {
+                            streamMap.getOutputMinFrameDuration(
+                                android.graphics.SurfaceTexture::class.java,
+                                size,
+                            )
+                        } catch (_: Exception) {
+                            0L
+                        }
+                    } else {
+                        0L
+                    }
+                    val aeMaxFps = aeRanges.maxOfOrNull { it.upper } ?: 30
+                    val recordMaxFps = if (recordDuration > 0L) {
+                        (1_000_000_000L / recordDuration).toInt().coerceAtLeast(1)
+                    } else {
+                        aeMaxFps
+                    }
+                    val combinedDuration = max(recordDuration, previewDuration)
+                    val combinedMaxFps = if (size in previewSizes && combinedDuration > 0L) {
+                        (1_000_000_000L / combinedDuration).toInt().coerceAtLeast(1)
+                    } else if (size in previewSizes) {
+                        aeMaxFps
+                    } else {
+                        0
+                    }
+                    val maxFps = min(recordMaxFps, aeMaxFps).coerceAtMost(60)
+                    val candidates = listOf(5, 10, 15, 20, 24, 25, 30, 60)
+                    for (fps in candidates) {
+                        if (fps > maxFps) continue
+                        if (aeRanges.isNotEmpty() && aeRanges.none { fps in it.lower..it.upper }) continue
+                        val value = mapOf(
+                            "width" to size.width,
+                            "height" to size.height,
+                            "fps" to fps,
+                            "previewSupported" to (size in previewSizes && fps <= combinedMaxFps),
+                        )
+                        formats["${size.width}x${size.height}@$fps"] = value
+                    }
+                }
+                val external = facing == CameraCharacteristics.LENS_FACING_EXTERNAL
+                output.add(
+                    mapOf(
+                        "id" to cameraId,
+                        "name" to when (facing) {
+                            CameraCharacteristics.LENS_FACING_BACK -> "Rear camera $cameraId"
+                            CameraCharacteristics.LENS_FACING_FRONT -> "Front camera $cameraId"
+                            CameraCharacteristics.LENS_FACING_EXTERNAL -> "External camera $cameraId"
+                            else -> "Camera $cameraId"
+                        },
+                        "type" to if (external) "externalCamera" else "camera2",
+                        "connected" to true,
+                        "rearFacing" to (facing == CameraCharacteristics.LENS_FACING_BACK),
+                        "recordingSupported" to formats.isNotEmpty(),
+                        "previewSupported" to formats.values.any {
+                            it["previewSupported"] == true
+                        },
+                        "formats" to formats.values.take(256).toList(),
+                    ),
+                )
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Camera discovery failed for $cameraId", exception)
+            }
+        }
+        return output
+    }
+}
+
+private data class HardenedEncoderChoice(
+    val name: String,
+    val mime: String,
+    val bitrate: Int,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+)
+
+private data class HardenedConfiguredEncoder(
+    val codec: MediaCodec,
+    val surface: Surface,
+    val choice: HardenedEncoderChoice,
+)
+
+private object HardenedEncoders {
+    fun configure(
+        requestedCodec: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        hevcBitrate: Int,
+        avcBitrate: Int,
+    ): HardenedConfiguredEncoder {
+        val mimes = when (requestedCodec) {
+            "hevc" -> listOf(HardenedContract.mimeHevc)
+            "avc" -> listOf(HardenedContract.mimeAvc)
+            else -> listOf(HardenedContract.mimeHevc, HardenedContract.mimeAvc)
+        }
+        val failures = ArrayList<String>()
+        for (mime in mimes) {
+            for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+                if (!info.isEncoder || info.supportedTypes.none { it.equals(mime, true) }) continue
+                val hardware = if (Build.VERSION.SDK_INT >= 29) {
+                    info.isHardwareAccelerated && !info.isSoftwareOnly
+                } else {
+                    val lower = info.name.lowercase()
+                    !lower.startsWith("omx.google.") &&
+                        !lower.startsWith("c2.android.") &&
+                        !lower.contains("software")
+                }
+                if (!hardware) continue
+
+                var codec: MediaCodec? = null
+                var surface: Surface? = null
+                try {
+                    val capabilities = info.getCapabilitiesForType(mime)
+                    if (!capabilities.colorFormats.contains(

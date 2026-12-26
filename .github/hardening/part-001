@@ -1,0 +1,220 @@
+        val file = context.getDatabasePath(HardenedContract.databaseName)
+        if (!file.isFile || file.length() == 0L) return false
+
+        var database: SQLiteDatabase? = null
+        try {
+            database = SQLiteDatabase.openDatabase(
+                file.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY,
+            )
+            val hasRecordsTable = database.query(
+                "sqlite_master",
+                arrayOf("name"),
+                "type = ? AND name = ?",
+                arrayOf("table", "records"),
+                null,
+                null,
+                null,
+                "1",
+            ).use { it.moveToFirst() }
+            if (!hasRecordsTable) return false
+            return database.query(
+                "records",
+                arrayOf("id"),
+                null,
+                null,
+                null,
+                null,
+                null,
+                "1",
+            ).use { it.moveToFirst() }
+        } catch (exception: SQLiteException) {
+            throw IllegalStateException(
+                "Unable to inspect the existing encrypted recording index",
+                exception,
+            )
+        } finally {
+            database?.close()
+        }
+    }
+
+    data class Encrypted(val nonce: ByteArray, val ciphertext: ByteArray)
+
+    private fun associatedData(id: String): ByteArray =
+        "naza-cam|recording|$id".toByteArray(StandardCharsets.UTF_8)
+
+    fun encrypt(id: String, plaintext: ByteArray): Encrypted {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.updateAAD(associatedData(id))
+        return Encrypted(cipher.iv, cipher.doFinal(plaintext))
+    }
+
+    fun decrypt(id: String, nonce: ByteArray, ciphertext: ByteArray): ByteArray {
+        require(nonce.size == 12) { "Invalid AES-GCM nonce" }
+        require(ciphertext.size >= 16) { "Invalid AES-GCM ciphertext" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(associatedData(id))
+        return cipher.doFinal(ciphertext)
+    }
+}
+
+private data class HardenedRecord(
+    val id: String,
+    val fileName: String,
+    val started: String,
+    val ended: String,
+    val bytes: Long,
+    val protected: Boolean = false,
+    val verified: Boolean = false,
+) {
+    fun json(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("fileName", fileName)
+        .put("started", started)
+        .put("ended", ended)
+        .put("bytes", bytes)
+        .put("protected", protected)
+        .put("verified", verified)
+
+    fun map(): Map<String, Any> = mapOf(
+        "id" to id,
+        "fileName" to fileName,
+        "started" to started,
+        "ended" to ended,
+        "bytes" to bytes,
+        "protected" to protected,
+        "verified" to verified,
+    )
+
+    companion object {
+        fun fromJson(json: JSONObject): HardenedRecord = HardenedRecord(
+            id = json.getString("id"),
+            fileName = json.getString("fileName"),
+            started = json.getString("started"),
+            ended = json.getString("ended"),
+            bytes = json.getLong("bytes"),
+            protected = json.optBoolean("protected"),
+            verified = json.optBoolean("verified"),
+        )
+    }
+}
+
+private class HardenedIndex(
+    context: Context,
+    private val vault: HardenedKeyVault,
+) : SQLiteOpenHelper(context, HardenedContract.databaseName, null, 1) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        // Do not issue query-returning PRAGMAs through execSQL(). Android's
+        // SQLite wrapper rejects those on some vendor builds.
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE records(
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                nonce BLOB NOT NULL,
+                payload BLOB NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        error("Explicit encrypted-index migration required: $oldVersion -> $newVersion")
+    }
+
+    @Synchronized
+    fun save(record: HardenedRecord) {
+        require(validRecordId(record.id)) { "Invalid recording id" }
+        val plaintext = record.json().toString().toByteArray(StandardCharsets.UTF_8)
+        require(plaintext.size <= HardenedContract.maxMetadataBytes) {
+            "Recording metadata exceeds the safe size limit"
+        }
+        try {
+            val encrypted = vault.encrypt(record.id, plaintext)
+            val values = ContentValues().apply {
+                put("id", record.id)
+                put("nonce", encrypted.nonce)
+                put("payload", encrypted.ciphertext)
+            }
+            val database = writableDatabase
+            database.beginTransaction()
+            try {
+                val changed = database.update("records", values, "id = ?", arrayOf(record.id))
+                if (changed == 0) database.insertOrThrow("records", null, values)
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
+            }
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    private fun decode(id: String, nonce: ByteArray, payload: ByteArray): HardenedRecord {
+        require(nonce.size == 12) { "Invalid encrypted-record nonce" }
+        require(payload.size in 16..(HardenedContract.maxMetadataBytes + 16)) {
+            "Invalid encrypted-record payload size"
+        }
+        val plaintext = vault.decrypt(id, nonce, payload)
+        try {
+            val record = HardenedRecord.fromJson(
+                JSONObject(String(plaintext, StandardCharsets.UTF_8)),
+            )
+            check(record.id == id && validRecordId(record.id)) {
+                "Encrypted recording identity mismatch"
+            }
+            check(record.fileName.isNotBlank() && record.bytes >= 0L) {
+                "Invalid encrypted recording metadata"
+            }
+            Instant.parse(record.started)
+            Instant.parse(record.ended)
+            return record
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun get(id: String): HardenedRecord? {
+        require(validRecordId(id)) { "Invalid recording id" }
+        readableDatabase.query(
+            "records",
+            arrayOf("id", "nonce", "payload"),
+            "id = ?",
+            arrayOf(id),
+            null,
+            null,
+            null,
+            "1",
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return decode(cursor.getString(0), cursor.getBlob(1), cursor.getBlob(2))
+        }
+    }
+
+    @Synchronized
+    fun list(newestFirst: Boolean = true): List<HardenedRecord> {
+        val database = readableDatabase
+        val count = android.database.DatabaseUtils.queryNumEntries(database, "records")
+        check(count <= HardenedContract.maxRecords) {
+            "Recording index exceeds the safe record limit"
+        }
+        val result = ArrayList<HardenedRecord>(count.toInt())
+        database.query(
+            "records",
+            arrayOf("id", "nonce", "payload"),
+            null,
+            null,
+            null,
+            null,
+            "sequence ${if (newestFirst) "DESC" else "ASC"}",
+            HardenedContract.maxRecords.toString(),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {

@@ -1,0 +1,220 @@
+            Notification.Builder(this, HardenedContract.notificationChannel)
+        } else {
+            Notification.Builder(this)
+        }
+        return builder
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle("Naza Cam")
+            .setContentText("Dashcam service active")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .build()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == HardenedContract.actionStop) {
+            val engine = HardenedRuntime.engine(this)
+            engine.handler.post {
+                engine.stop()
+                Handler(Looper.getMainLooper()).post {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+            return START_NOT_STICKY
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                HardenedContract.notificationId,
+                notification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+            )
+        } else {
+            startForeground(HardenedContract.notificationId, notification())
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        val engine = HardenedRuntime.engine(this)
+        engine.handler.post { engine.stop() }
+        super.onDestroy()
+    }
+}
+
+class MainActivity : FlutterActivity() {
+    private lateinit var engine: HardenedEngine
+    private val main = Handler(Looper.getMainLooper())
+    private var methodChannel: MethodChannel? = null
+    private var eventChannel: EventChannel? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        engine = HardenedRuntime.engine(this)
+        engine.setTextureRegistry(flutterEngine.renderer)
+        eventChannel = EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            HardenedContract.events,
+        ).also { channel ->
+            channel.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    engine.setEventSink(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    engine.setEventSink(null)
+                }
+            })
+        }
+        methodChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            HardenedContract.methods,
+        ).also { channel ->
+            channel.setMethodCallHandler(::handleMethod)
+        }
+    }
+
+    private fun async(
+        operationName: String,
+        result: MethodChannel.Result,
+        operation: () -> Any?,
+        onFailure: (() -> Unit)? = null,
+    ) {
+        engine.handler.post {
+            try {
+                val value = operation()
+                main.post { result.success(value) }
+            } catch (exception: Exception) {
+                Log.e(HardenedContract.logTag, "$operationName failed", exception)
+                main.post {
+                    onFailure?.invoke()
+                    result.error(
+                        "NAZA_CAM_ERROR",
+                        "$operationName: ${exception.message ?: exception.javaClass.simpleName}",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleMethod(call: MethodCall, result: MethodChannel.Result) {
+        val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
+        when (call.method) {
+            "initialize" -> async("initialize", result, {
+                check(args.intValue("protocol", 0, 0, 100) == HardenedContract.protocol) {
+                    "Native protocol mismatch"
+                }
+                engine.initialize()
+            })
+
+            "cameras" -> async("camera discovery", result, engine::cameras)
+            "status" -> async("recorder status", result, engine::status)
+            "telemetry" -> async("device telemetry", result, engine::telemetry)
+            "storage" -> async("storage status", result, engine::storageStatus)
+
+            "start" -> {
+                val serviceIntent = Intent(this, DriveRecordingService::class.java)
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        startForegroundService(serviceIntent)
+                    } else {
+                        startService(serviceIntent)
+                    }
+                    if (args.boolValue("keepAwake")) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    async(
+                        "start capture",
+                        result,
+                        {
+                            engine.start(args)
+                            engine.status()
+                        },
+                        onFailure = {
+                            stopService(serviceIntent)
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        },
+                    )
+                } catch (exception: Exception) {
+                    result.error(
+                        "NAZA_CAM_ERROR",
+                        "start foreground service: ${exception.message ?: exception.javaClass.simpleName}",
+                        null,
+                    )
+                }
+            }
+
+            "stop" -> async("stop capture", result, {
+                engine.stop()
+                main.post {
+                    stopService(Intent(this, DriveRecordingService::class.java))
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                engine.status()
+            })
+
+            "recordings" -> async("list recordings", result, engine::recordings)
+            "protect" -> async("protect recording", result, {
+                engine.protect(args.stringValue("id"), args.boolValue("value"))
+                mapOf("ok" to true)
+            })
+            "delete" -> async("delete recording", result, {
+                engine.delete(args.stringValue("id"))
+                mapOf("ok" to true)
+            })
+            "protectIncident" -> async("protect incident", result, {
+                engine.protectIncident()
+                mapOf("ok" to true)
+            })
+            "maintenance" -> async("storage maintenance", result, {
+                engine.maintenance(args)
+                mapOf("ok" to true)
+            })
+            "mediaPath" -> async("resolve recording", result, {
+                mapOf("path" to engine.path(args.stringValue("id")))
+            })
+            "verified" -> async("mark verified", result, {
+                engine.verified(args.stringValue("id"))
+                mapOf("ok" to true)
+            })
+            else -> result.notImplemented()
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        methodChannel?.setMethodCallHandler(null)
+        eventChannel?.setStreamHandler(null)
+        engine.detachFlutter()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+}
+KOTLIN_NATIVE
+
+cat > /tmp/naza_cam_patch_dart.py <<'PY_DART_PATCH'
+from pathlib import Path
+import re
+import os
+
+path = Path('lib/main.dart')
+text = path.read_text(encoding='utf-8')
+
+
+def replace_once(old: str, new: str, label: str) -> None:
+    global text
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f'ERROR: {label}: expected 1 exact match, found {count}')
+    text = text.replace(old, new, 1)
+
+
+def sub_once(pattern: str, replacement: str, label: str, flags: int = 0) -> None:
+    global text
+    text2, count = re.subn(pattern, replacement, text, count=1, flags=flags)
+    if count != 1:
+        raise SystemExit(f'ERROR: {label}: expected 1 regex match, found {count}')
+    text = text2
+
+

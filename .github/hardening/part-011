@@ -1,0 +1,220 @@
+      }
+''',
+    '''      if (settings.audio) {
+        if (!audioSupported) {
+          throw StateError('Audio capture is unavailable in this build.');
+        }
+        await permissions.microphone();
+      }
+
+      if (settings.gps) {
+        if (!gpsSupported) {
+          throw StateError('GPS recording is unavailable in this build.');
+        }
+        await permissions.location();
+      }
+''',
+    'unsupported feature guards',
+)
+
+replace_once(
+    '''  Future<void> updateTelemetry() {
+    return operation(() async {
+      telemetry = await native.telemetry();
+      storage = await native.storage();
+      recorder = await native.status();
+    });
+  }
+''',
+    '''  Future<void> updateTelemetry({bool userInitiated = false}) {
+    Future<void> readStatus() async {
+      telemetry = await native.telemetry();
+      storage = await native.storage();
+      recorder = await native.status();
+    }
+
+    if (userInitiated) {
+      return operation(readStatus);
+    }
+
+    return serial.run(() async {
+      try {
+        await readStatus();
+        refresh();
+      } catch (statusError) {
+        debugPrint('Background status refresh failed: $statusError');
+      }
+    });
+  }
+''',
+    'background telemetry refresh',
+)
+
+replace_once(
+    '''        case 'recorder':
+          recorder = RecorderStatus.fromJson(asMap(event['data']));
+          break;
+''',
+    '''        case 'recorder':
+          final nextRecorder = RecorderStatus.fromJson(asMap(event['data']));
+          recorder = nextRecorder;
+          if (nextRecorder.state == RecorderState.failed &&
+              nextRecorder.error != null) {
+            error = nextRecorder.error;
+          }
+          break;
+''',
+    'asynchronous recorder failure details',
+)
+
+replace_once(
+    '''    profile =
+        widget.controller.profiles[widget.camera.id] ??
+        CameraProfile(cameraId: widget.camera.id);
+''',
+    '''    final loaded =
+        widget.controller.profiles[widget.camera.id] ??
+        CameraProfile(cameraId: widget.camera.id);
+    final savedFormatStillExists = loaded.formatId == null ||
+        widget.camera.formats.any((format) => format.id == loaded.formatId);
+    profile = savedFormatStillExists
+        ? loaded
+        : loaded.patch({'formatId': null});
+''',
+    'stale saved camera format handling',
+)
+
+replace_once(
+    '''    } catch (_) {}
+  }
+
+  void navigate(Page value) {
+''',
+    '''    } catch (eventError) {
+      error = 'Malformed native event: ${eventError.runtimeType}';
+      refresh();
+    }
+  }
+
+  void navigate(Page value) {
+''',
+    'native event validation',
+)
+
+replace_once(
+    '''              SwitchListTile(
+                title: const Text('GPS telemetry'),
+                value: s.gps,
+                onChanged: controller.recorder.active
+                    ? null
+                    : (value) {
+                        controller.updateSettings({'gps': value});
+                      },
+              ),
+''',
+    '''              SwitchListTile(
+                title: const Text('GPS telemetry'),
+                subtitle: Text(
+                  controller.gpsSupported
+                      ? 'Store local GPS telemetry with recordings.'
+                      : 'Unavailable until the native GPS recorder is implemented.',
+                ),
+                value: controller.gpsSupported && s.gps,
+                onChanged: controller.recorder.active || !controller.gpsSupported
+                    ? null
+                    : (value) {
+                        controller.updateSettings({'gps': value});
+                      },
+              ),
+''',
+    'GPS settings switch',
+)
+
+replace_once(
+    '''              SwitchListTile(
+                title: const Text('Record audio'),
+                value: s.audio,
+                onChanged: controller.recorder.active
+                    ? null
+                    : (value) {
+                        controller.updateSettings({'audio': value});
+                      },
+              ),
+''',
+    '''              SwitchListTile(
+                title: const Text('Record audio'),
+                subtitle: Text(
+                  controller.audioSupported
+                      ? 'Record a local microphone track.'
+                      : 'Unavailable until the native audio muxer is implemented.',
+                ),
+                value: controller.audioSupported && s.audio,
+                onChanged: controller.recorder.active || !controller.audioSupported
+                    ? null
+                    : (value) {
+                        controller.updateSettings({'audio': value});
+                      },
+              ),
+''',
+    'audio settings switch',
+)
+
+replace_once(
+    '''    database.execute('PRAGMA journal_mode=WAL');
+    database.execute('PRAGMA synchronous=FULL');
+    database.execute('PRAGMA secure_delete=ON');
+    database.execute('PRAGMA busy_timeout=5000');
+''',
+    '''    database.select('PRAGMA journal_mode=WAL');
+    database.select('PRAGMA synchronous=FULL');
+    database.select('PRAGMA secure_delete=ON');
+    database.select('PRAGMA busy_timeout=5000');
+''',
+    'Dart SQLite PRAGMAs',
+)
+
+replace_once(
+    "        '-xerror',\n        '-i',",
+    "        '-xerror',\n        '-threads',\n        '1',\n        '-protocol_whitelist',\n        'file,pipe',\n        '-i',",
+    'bounded FFmpeg verification',
+)
+
+path.write_text(text, encoding='utf-8')
+print('✓ Hardened lib/main.dart')
+PY_DART_PATCH
+python3 /tmp/naza_cam_patch_dart.py
+rm -f /tmp/naza_cam_patch_dart.py
+
+cat > android/app/src/main/AndroidManifest.xml <<'ANDROID_MANIFEST'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+
+    <!-- Release builds deliberately have no INTERNET permission. -->
+
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <application
+        android:name="${applicationName}"
+        android:label="Naza Cam"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:hardwareAccelerated="true"
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
+            <meta-data
+                android:name="io.flutter.embedding.android.NormalTheme"

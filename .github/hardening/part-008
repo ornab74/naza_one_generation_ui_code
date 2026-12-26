@@ -1,0 +1,220 @@
+                previousFrameTime = current
+
+                if (encoder != null && !storage.maintain()) {
+                    fail("Storage reserve exhausted")
+                    return
+                }
+                val config = captureConfig
+                val thermal = thermalState()
+                val storageSnapshot = storage.status()
+                if (config?.thermalProtection == true && thermal == "critical") {
+                    fail("Critical Android thermal condition")
+                    return
+                }
+                reduceBitrateIfNeeded(thermal, storageSnapshot["pressure"]?.toString())
+                emit("recorder", status())
+                emit("storage", storageSnapshot)
+                emit("telemetry", telemetry())
+                if (running.get()) handler.postDelayed(this, HardenedContract.monitorMs)
+            } catch (exception: Exception) {
+                fail("Recorder monitor failure: ${exception.message}")
+            }
+        }
+    }
+
+    fun stop() {
+        stopInternal(failed = false, failureMessage = null)
+    }
+
+    private fun stopInternal(failed: Boolean, failureMessage: String?) {
+        val wasRunning = running.getAndSet(false)
+        if (!wasRunning && !failed && state == "failed") {
+            return
+        }
+        generation++
+        openAttempt++
+        handler.removeCallbacks(drainRunnable)
+        handler.removeCallbacks(monitorRunnable)
+        reconnectRunnable?.let(handler::removeCallbacks)
+        reconnectRunnable = null
+        cancelStartupTimeout()
+        reconnectAttempts = 0
+        if (wasRunning) state = "stopping"
+
+        try {
+            captureSession?.stopRepeating()
+        } catch (_: Exception) {
+        }
+        try {
+            captureSession?.abortCaptures()
+        } catch (_: Exception) {
+        }
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+        try {
+            camera?.close()
+        } catch (_: Exception) {
+        }
+        camera = null
+
+        var finalizationError: String? = null
+        val activeEncoder = encoder
+        if (activeEncoder != null) {
+            var eosSeen = false
+            try {
+                activeEncoder.signalEndOfInputStream()
+                val deadline = SystemClock.elapsedRealtime() + 2000L
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    if (drainAvailable(32, 10_000L)) {
+                        eosSeen = true
+                        break
+                    }
+                }
+                if (!eosSeen && !failed) {
+                    finalizationError = "Encoder did not finish before the shutdown deadline"
+                }
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Encoder EOS drain failed", exception)
+                if (!failed) {
+                    finalizationError = "Encoder shutdown failed"
+                }
+            }
+            try {
+                writer?.finish()
+            } catch (exception: Exception) {
+                Log.e(HardenedContract.logTag, "Final segment could not be finalized", exception)
+                if (!failed) finalizationError = "Final segment requires recovery"
+            }
+            try {
+                activeEncoder.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                activeEncoder.release()
+            } catch (_: Exception) {
+            }
+        }
+        encoder = null
+        writer = null
+        try {
+            encoderSurface?.release()
+        } catch (_: Exception) {
+        }
+        encoderSurface = null
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+        previewSurface = null
+
+        val entry = textureEntry
+        textureEntry = null
+        if (entry != null) {
+            try {
+                onUiThreadBlocking { entry.release() }
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Flutter texture release failed", exception)
+            }
+        }
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+        captureConfig = null
+        encoderChoice = null
+        currentBitrate = 0
+        started = null
+        val completedWithFailure = failed || finalizationError != null
+        state = if (completedWithFailure) "failed" else "idle"
+        error = if (failed) {
+            failureMessage ?: error ?: "Recorder failed"
+        } else {
+            finalizationError
+        }
+        emit("recorder", status())
+        emit("storage", storage.status())
+    }
+
+    private fun fail(message: String) {
+        Log.e(HardenedContract.logTag, message)
+        error = message
+        stopInternal(failed = true, failureMessage = message)
+        context.stopService(Intent(context, DriveRecordingService::class.java))
+    }
+
+    fun protectIncident() {
+        check(state == "recording") { "No active recording" }
+        writer?.protectCurrentAndNext()
+        storage.latest()?.let {
+            storage.setProtected(it.id, true)
+        }
+    }
+
+    fun recordings(): List<Map<String, Any>> = storage.list().map(HardenedRecord::map)
+
+    fun protect(id: String, value: Boolean) = storage.setProtected(id, value)
+    fun delete(id: String) = storage.delete(id)
+    fun path(id: String): String = storage.path(id)
+
+    fun verified(id: String) {
+        storage.setVerified(id)
+    }
+
+    fun maintenance(args: Map<*, *>) {
+        configureStorage(args)
+        check(storage.maintain()) { "Storage policy cannot be satisfied" }
+    }
+}
+
+private object HardenedRuntime {
+    @Volatile
+    private var instance: HardenedEngine? = null
+
+    @Synchronized
+    fun engine(context: Context): HardenedEngine {
+        val existing = instance
+        if (existing != null) return existing
+        return HardenedEngine(context.applicationContext).also { instance = it }
+    }
+}
+
+class DriveRecordingService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    HardenedContract.notificationChannel,
+                    "Naza Cam recording",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Active local dashcam recording"
+                    setShowBadge(false)
+                },
+            )
+        }
+    }
+
+    private fun notification(): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, DriveRecordingService::class.java).apply {
+                action = HardenedContract.actionStop
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = if (Build.VERSION.SDK_INT >= 26) {

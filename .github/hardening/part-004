@@ -1,0 +1,220 @@
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                        )
+                    ) continue
+                    val video = capabilities.videoCapabilities
+                    if (!video.areSizeAndRateSupported(width, height, fps.toDouble())) continue
+                    val requested = if (mime == HardenedContract.mimeHevc) hevcBitrate else avcBitrate
+                    val bitrate = requested.coerceIn(
+                        video.bitrateRange.lower,
+                        video.bitrateRange.upper,
+                    )
+                    val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                        setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                        )
+                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                        if (capabilities.encoderCapabilities.isBitrateModeSupported(
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                            )
+                        ) {
+                            setInteger(
+                                MediaFormat.KEY_BITRATE_MODE,
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                            )
+                        }
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        }
+                    }
+                    codec = MediaCodec.createByCodecName(info.name)
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    surface = codec.createInputSurface()
+                    codec.start()
+                    return HardenedConfiguredEncoder(
+                        codec,
+                        surface,
+                        HardenedEncoderChoice(info.name, mime, bitrate, width, height, fps),
+                    )
+                } catch (exception: Exception) {
+                    failures.add("${info.name}: ${exception.javaClass.simpleName}")
+                    try {
+                        surface?.release()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        codec?.release()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        error(
+            if (failures.isEmpty()) "No compatible hardware encoder" else
+                "Hardware encoder configuration failed: ${failures.take(3).joinToString()}"
+        )
+    }
+}
+
+private class HardenedSegmentWriter(
+    private val storage: HardenedStorage,
+    private val segmentSeconds: Int,
+    private val onFinalized: (HardenedRecord) -> Unit,
+) {
+    private var format: MediaFormat? = null
+    private var muxer: MediaMuxer? = null
+    private var track = -1
+    private var temporary: File? = null
+    private var currentId: String? = null
+    private var started: String? = null
+    private var firstPts = -1L
+    private var lastPts = -1L
+    private var samples = 0L
+    private var segmentBytes = 0L
+    private var rotationRequested = false
+    private var protectCurrent = false
+    private var protectNext = 0
+
+    fun setFormat(value: MediaFormat) {
+        if (format == null) format = value
+    }
+
+    fun requestSyncFrameIfDue(): Boolean {
+        if (rotationRequested || firstPts < 0L || lastPts < 0L) return false
+        if (lastPts - firstPts < segmentSeconds * 1_000_000L) return false
+        rotationRequested = true
+        return true
+    }
+
+    fun protectCurrentAndNext() {
+        protectCurrent = true
+        protectNext = max(protectNext, 1)
+    }
+
+    private fun begin(pts: Long) {
+        check(storage.maintain()) { "Storage reserve exhausted" }
+        val id = randomId()
+        val file = File(storage.root, "$id.partial")
+        check(!file.exists()) { "Temporary recording already exists" }
+        val mediaFormat = format ?: error("Encoder output format unavailable")
+        val newMuxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        try {
+            track = newMuxer.addTrack(mediaFormat)
+            newMuxer.start()
+        } catch (exception: Exception) {
+            try {
+                newMuxer.release()
+            } finally {
+                file.delete()
+            }
+            throw exception
+        }
+        storage.beginActive(file.name)
+        muxer = newMuxer
+        temporary = file
+        currentId = id
+        started = utcNow()
+        firstPts = pts
+        lastPts = pts
+        samples = 0L
+        segmentBytes = 0L
+        rotationRequested = false
+        if (!protectCurrent && protectNext > 0) {
+            protectCurrent = true
+            protectNext--
+        }
+    }
+
+    fun write(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
+        if (info.size <= 0) return
+        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) return
+        val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+        if (muxer == null) {
+            if (!keyframe) return
+            begin(info.presentationTimeUs)
+        } else if (rotationRequested && keyframe) {
+            finish()
+            begin(info.presentationTimeUs)
+        }
+        val relativePts = info.presentationTimeUs - firstPts
+        if (relativePts < 0L) return
+        val adjusted = MediaCodec.BufferInfo().apply {
+            set(
+                info.offset,
+                info.size,
+                relativePts,
+                info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME,
+            )
+        }
+        buffer.position(info.offset)
+        buffer.limit(info.offset + info.size)
+        muxer?.writeSampleData(track, buffer, adjusted)
+        lastPts = info.presentationTimeUs
+        samples++
+        segmentBytes += info.size.toLong()
+        storage.updateActiveBytes(segmentBytes)
+    }
+
+    fun finish() {
+        val currentMuxer = muxer ?: return
+        val partial = temporary
+        val segmentId = currentId
+        val segmentStarted = started
+        val shouldProtect = protectCurrent
+        val sampleCount = samples
+
+        muxer = null
+        temporary = null
+        currentId = null
+        started = null
+        firstPts = -1L
+        lastPts = -1L
+        samples = 0L
+        segmentBytes = 0L
+        rotationRequested = false
+        protectCurrent = false
+
+        var stopped = false
+        var stopFailure: Exception? = null
+        try {
+            if (sampleCount > 0) {
+                currentMuxer.stop()
+                stopped = true
+            }
+        } catch (exception: Exception) {
+            stopFailure = exception
+        } finally {
+            currentMuxer.release()
+        }
+        if (stopFailure != null) {
+            storage.endActive(preserveAsOrphan = true)
+            throw stopFailure
+        }
+        if (!stopped || partial == null || segmentId == null || segmentStarted == null) {
+            val deleted = try {
+                partial?.delete() ?: true
+            } catch (_: Exception) {
+                false
+            }
+            storage.endActive(preserveAsOrphan = !deleted)
+            return
+        }
+
+        val destination = File(storage.root, "$segmentId.mp4")
+        check(!destination.exists()) { "Final recording already exists" }
+        if (!partial.renameTo(destination)) {
+            storage.endActive(preserveAsOrphan = true)
+            error("Unable to finalize recording segment")
+        }
+        storage.endActive(preserveAsOrphan = false)
+        val record = HardenedRecord(
+            id = segmentId,
+            fileName = destination.name,
+            started = segmentStarted,
+            ended = utcNow(),
+            bytes = destination.length(),
+            protected = shouldProtect,
+        )
+        try {
