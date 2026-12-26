@@ -1276,6 +1276,54 @@ private class Engine(
             Looper.getMainLooper()
         )
 
+    /**
+     * Flutter TextureRegistry methods are @UiThread.
+     *
+     * Camera2 / MediaCodec stay on NazaCamEngine, but creation and release
+     * of Flutter texture entries must occur on Android's main thread.
+     */
+    private fun <T> onUiThreadBlocking(
+        operation: () -> T
+    ): T {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return operation()
+        }
+
+        val latch = java.util.concurrent.CountDownLatch(1)
+
+        var value: T? = null
+        var failure: Throwable? = null
+
+        main.post {
+            try {
+                value = operation()
+            } catch (throwable: Throwable) {
+                failure = throwable
+            } finally {
+                latch.countDown()
+            }
+        }
+
+        check(
+            latch.await(
+                10,
+                java.util.concurrent.TimeUnit.SECONDS
+            )
+        ) {
+            "Timed out waiting for Android UI thread"
+        }
+
+        failure?.let {
+            throw IllegalStateException(
+                "Android UI-thread operation failed",
+                it
+            )
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        return value as T
+    }
+
     private val cameraManager =
         context.getSystemService(
             Context.CAMERA_SERVICE
@@ -1760,21 +1808,26 @@ private class Engine(
                             "Flutter texture unavailable"
                         )
 
-                texture =
-                    registry
-                        .createSurfaceTexture()
+                val createdTexture =
+                    onUiThreadBlocking {
+                        registry.createSurfaceTexture()
+                    }
 
-                texture!!
-                    .surfaceTexture()
-                    .setDefaultBufferSize(
-                        width,
-                        height
-                    )
+                texture =
+                    createdTexture
+
+                onUiThreadBlocking {
+                    createdTexture
+                        .surfaceTexture()
+                        .setDefaultBufferSize(
+                            width,
+                            height
+                        )
+                }
 
                 previewSurface =
                     Surface(
-                        texture!!
-                            .surfaceTexture()
+                        createdTexture.surfaceTexture()
                     )
             }
 
@@ -2257,11 +2310,22 @@ private class Engine(
         previewSurface =
             null
 
-        texture
-            ?.release()
+        val textureToRelease =
+            texture
 
         texture =
             null
+
+        if (textureToRelease != null) {
+            try {
+                onUiThreadBlocking {
+                    textureToRelease.release()
+                }
+            } catch (_: Exception) {
+                // Continue releasing recorder resources even if Flutter
+                // has already detached its renderer.
+            }
+        }
 
         preview =
             false
