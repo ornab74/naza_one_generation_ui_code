@@ -1,5 +1,6 @@
 package com.qroadscan.nazacam
 
+import android.annotation.SuppressLint
 import android.Manifest
 import android.app.ActivityManager
 import android.app.Notification
@@ -1487,7 +1488,13 @@ private class HardenedEngine(private val context: Context) {
         handler.postDelayed(task, delayMs)
     }
 
+    @SuppressLint("MissingPermission")
     private fun openCamera(localGeneration: Long): Long {
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            throw SecurityException("Camera permission was revoked")
+        }
         val config = captureConfig ?: error("Capture configuration unavailable")
         val localAttempt = ++openAttempt
         cameraManager.openCamera(
