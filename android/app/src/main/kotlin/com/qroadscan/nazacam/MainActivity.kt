@@ -41,6 +41,9 @@ import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -211,7 +214,25 @@ private data class HardenedRecord(
     val bytes: Long,
     val protected: Boolean = false,
     val verified: Boolean = false,
+    val cameraId: String = "",
+    val cameraRole: String = "unknown",
+    val sessionId: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val codec: String = "",
+    val orientation: Int = 0,
+    val evidenceSequence: Long = 0L,
+    val videoSha256: String = "",
+    val plainBytes: Long = 0L,
 ) {
+    fun evidenceMeta() = EvidenceMeta(
+        id, cameraId, cameraRole, sessionId, started, ended, width, height,
+        fps, codec, orientation,
+    )
+
+    fun sealedClip() = SealedClip(evidenceSequence, videoSha256, plainBytes)
+
     fun json(): JSONObject = JSONObject()
         .put("id", id)
         .put("fileName", fileName)
@@ -220,6 +241,17 @@ private data class HardenedRecord(
         .put("bytes", bytes)
         .put("protected", protected)
         .put("verified", verified)
+        .put("cameraId", cameraId)
+        .put("cameraRole", cameraRole)
+        .put("sessionId", sessionId)
+        .put("width", width)
+        .put("height", height)
+        .put("fps", fps)
+        .put("codec", codec)
+        .put("orientation", orientation)
+        .put("evidenceSequence", evidenceSequence)
+        .put("videoSha256", videoSha256)
+        .put("plainBytes", plainBytes)
 
     fun map(): Map<String, Any> = mapOf(
         "id" to id,
@@ -229,6 +261,17 @@ private data class HardenedRecord(
         "bytes" to bytes,
         "protected" to protected,
         "verified" to verified,
+        "cameraId" to cameraId,
+        "cameraRole" to cameraRole,
+        "sessionId" to sessionId,
+        "width" to width,
+        "height" to height,
+        "fps" to fps,
+        "codec" to codec,
+        "orientation" to orientation,
+        "evidenceSequence" to evidenceSequence,
+        "videoSha256" to videoSha256,
+        "plainBytes" to plainBytes,
     )
 
     companion object {
@@ -240,6 +283,17 @@ private data class HardenedRecord(
             bytes = json.getLong("bytes"),
             protected = json.optBoolean("protected"),
             verified = json.optBoolean("verified"),
+            cameraId = json.optString("cameraId"),
+            cameraRole = json.optString("cameraRole", "unknown"),
+            sessionId = json.optString("sessionId"),
+            width = json.optInt("width"),
+            height = json.optInt("height"),
+            fps = json.optInt("fps"),
+            codec = json.optString("codec"),
+            orientation = json.optInt("orientation"),
+            evidenceSequence = json.optLong("evidenceSequence"),
+            videoSha256 = json.optString("videoSha256"),
+            plainBytes = json.optLong("plainBytes"),
         )
     }
 }
@@ -374,7 +428,7 @@ private class HardenedIndex(
 }
 
 private class HardenedStorage(
-    context: Context,
+    private val context: Context,
     private val index: HardenedIndex,
 ) {
     val root: File = File(context.filesDir, "recordings").apply {
@@ -389,8 +443,23 @@ private class HardenedStorage(
     private val records = LinkedHashMap<String, HardenedRecord>()
     private var indexedBytes = 0L
     private var protectedBytes = 0L
-    private var activeBytes = 0L
-    private var activeFileName: String? = null
+    private val activeFiles = LinkedHashMap<String, Long>()
+    private val activeBytes: Long get() = activeFiles.values.sum()
+    private var pendingSeals = 0
+    private val pendingRecords = LinkedHashMap<String, HardenedRecord>()
+    private val pendingProtection = HashSet<String>()
+    private var missingSealedCount = 0
+    private val sealExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val evidence by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        EvidenceVault(context, root)
+    }
+
+    fun ensureEvidence() {
+        evidence.fingerprint()
+    }
+
+    @Synchronized
+    fun pending(): Int = pendingSeals
     private var orphanBytes = 0L
     private var validCount = 0
     private var lastReconcileMs = 0L
@@ -435,13 +504,15 @@ private class HardenedStorage(
         var newIndexedBytes = 0L
         var newProtectedBytes = 0L
         var newValidCount = 0
+        var newMissingSealedCount = 0
         val missing = ArrayList<String>()
         val indexedNames = HashSet<String>()
 
         for ((id, record) in records) {
             val file = fileFor(record)
             if (!file.isFile) {
-                missing.add(id)
+                // Never silently erase the encrypted index of a sealed clip.
+                if (record.evidenceSequence == 0L) missing.add(id) else newMissingSealedCount++
                 continue
             }
             val size = file.length()
@@ -456,10 +527,10 @@ private class HardenedStorage(
             records.remove(id)
         }
 
-        val activeName = activeFileName
+        val activeNames = activeFiles.keys.toSet()
         var newOrphanBytes = 0L
         root.listFiles()?.forEach { file ->
-            if (!file.isFile || file.name in indexedNames || file.name == activeName) return@forEach
+            if (!file.isFile || file.name in indexedNames || file.name in activeNames) return@forEach
             if (file.length() == 0L && file.name.endsWith(".partial")) {
                 file.delete()
             } else {
@@ -470,32 +541,159 @@ private class HardenedStorage(
         indexedBytes = newIndexedBytes
         protectedBytes = newProtectedBytes
         validCount = newValidCount
+        missingSealedCount = newMissingSealedCount
         orphanBytes = newOrphanBytes
         lastReconcileMs = now
     }
 
     @Synchronized
     fun beginActive(fileName: String) {
-        check(activeFileName == null) { "A recording segment is already active" }
         fileForName(fileName)
-        activeFileName = fileName
-        activeBytes = 0L
+        check(fileName !in activeFiles) { "Recording segment already active" }
+        activeFiles[fileName] = 0L
     }
 
     @Synchronized
-    fun updateActiveBytes(bytes: Long) {
-        activeBytes = max(0L, bytes)
+    fun updateActiveBytes(fileName: String, bytes: Long) {
+        if (fileName in activeFiles) activeFiles[fileName] = max(0L, bytes)
     }
 
     @Synchronized
-    fun endActive(preserveAsOrphan: Boolean) {
-        val name = activeFileName
-        if (preserveAsOrphan && name != null) {
-            val file = fileForName(name)
+    fun endActive(fileName: String?, preserveAsOrphan: Boolean) {
+        if (fileName == null) return
+        val tracked = activeFiles.remove(fileName) != null
+        if (tracked && preserveAsOrphan) {
+            val file = fileForName(fileName)
             if (file.isFile) orphanBytes += file.length()
         }
-        activeFileName = null
-        activeBytes = 0L
+    }
+
+    @Synchronized
+    private fun preserveRaw(raw: File, id: String) {
+        val recovery = fileForName("$id.unsealed")
+        val renamed = raw.isFile && !recovery.exists() && raw.renameTo(recovery)
+        endActive(raw.name, preserveAsOrphan = !renamed)
+        if (renamed) noteOrphan(recovery)
+    }
+
+    /**
+     * Finalize on a bounded, serial evidence worker, not the camera/drain thread.
+     * The raw MP4 stays private and accounted for until authenticated encryption
+     * and the existing SQLite index have both committed.
+     */
+    @Synchronized
+    fun queueSeal(
+        record: HardenedRecord,
+        raw: File,
+        onFinalized: (HardenedRecord) -> Unit,
+        onFailure: (String) -> Unit,
+    ) {
+        val encrypted = fileForName(record.id + ".ncz")
+        try {
+            check(pendingSeals < 4) { "Evidence sealing is falling behind" }
+            check(maintain(raw.length() + raw.length() / 100L + HardenedContract.mib)) {
+                "Insufficient space to seal the recording"
+            }
+            beginActive(encrypted.name)
+            pendingSeals++
+            pendingRecords[record.id] = record
+            sealExecutor.execute {
+                try {
+                    val clip = evidence.seal(raw, encrypted, record.evidenceMeta())
+                    val sealed = record.copy(
+                        fileName = encrypted.name,
+                        bytes = encrypted.length(),
+                        evidenceSequence = clip.sequence,
+                        videoSha256 = clip.sha256,
+                        plainBytes = clip.plainBytes,
+                    )
+                    val committed = synchronized(this) {
+                        val pinned = if (record.id in pendingProtection) sealed.copy(protected = true) else sealed
+                        register(pinned)
+                        check(raw.delete()) { "Sealed video retained but plaintext cleanup failed" }
+                        endActive(raw.name, preserveAsOrphan = false)
+                        endActive(encrypted.name, preserveAsOrphan = false)
+                        pinned
+                    }
+                    onFinalized(committed)
+                } catch (exception: Exception) {
+                    synchronized(this) {
+                        preserveRaw(raw, record.id)
+                        endActive(encrypted.name, preserveAsOrphan = record.id !in records)
+                    }
+                    onFailure("Evidence sealing failed; recovery data retained: " +
+                        (exception.message ?: exception.javaClass.simpleName))
+                } finally {
+                    synchronized(this) {
+                        pendingRecords.remove(record.id)
+                        pendingProtection.remove(record.id)
+                        pendingSeals--
+                    }
+                }
+            }
+        } catch (exception: Exception) {
+            preserveRaw(raw, record.id)
+            endActive(encrypted.name, preserveAsOrphan = true)
+            throw exception
+        }
+    }
+
+    @Synchronized
+    fun protectLatestPerCamera(session: String) {
+        val ids = records.values.toList().asReversed()
+            .filter { it.sessionId == session && fileFor(it).isFile }
+            .distinctBy { it.cameraId }.map { it.id }
+        ids.forEach { setProtected(it, true) }
+        pendingRecords.values.toList().asReversed()
+            .filter { it.sessionId == session }.distinctBy { it.cameraId }
+            .forEach { pendingProtection.add(it.id) }
+    }
+
+    @Synchronized
+    fun verifyEvidence(id: String): Map<String, Any> {
+        check(pendingSeals == 0) { "Wait for evidence sealing to finish" }
+        val record = records[id] ?: error("Recording unavailable")
+        if (record.evidenceSequence == 0L) {
+            return mapOf("message" to "Legacy recording: no capture-time evidence signature")
+        }
+        evidence.verify(fileFor(record), record.evidenceMeta(), record.sealedClip())
+        return mapOf("message" to "Verified SHA-256, AES-GCM and signed evidence chain",
+            "sha256" to record.videoSha256, "fingerprint" to evidence.fingerprint())
+    }
+
+    @Synchronized
+    fun prepareMedia(id: String, bundle: Boolean): File {
+        check(pendingSeals == 0) { "Wait for evidence sealing to finish" }
+        val record = records[id] ?: error("Recording unavailable")
+        val source = fileFor(record)
+        check(source.isFile) { "Recording file is missing" }
+        if (bundle) check(record.evidenceSequence > 0) { "Legacy recording has no evidence signature" }
+        val cache = File(context.cacheDir, "naza-exports").apply {
+            check(isDirectory || mkdirs())
+        }
+        val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+        cache.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        val required = max(record.bytes, record.plainBytes)
+        check(StatFs(cache.absolutePath).availableBytes > required + 64L * HardenedContract.mib) {
+            "Not enough space for the export copy"
+        }
+        val folder = File(cache, randomId()).apply { check(mkdir()) }
+        val target = File(folder, "naza-" + record.id + if (bundle) ".zip" else ".mp4")
+        try {
+            if (bundle) {
+                evidence.bundle(source, target, record.evidenceMeta(), record.sealedClip())
+            } else if (record.evidenceSequence > 0L) {
+                java.io.FileOutputStream(target).buffered().use { output ->
+                    evidence.verify(source, record.evidenceMeta(), record.sealedClip(), output)
+                }
+            } else {
+                source.copyTo(target)
+            }
+            return target
+        } catch (exception: Exception) {
+            folder.deleteRecursively()
+            throw exception
+        }
     }
 
     @Synchronized
@@ -506,12 +704,12 @@ private class HardenedStorage(
 
     private fun reclaimableOrphanFiles(): List<File> {
         val indexedNames = records.values.mapTo(HashSet()) { it.fileName }
-        val activeName = activeFileName
+        val activeNames = activeFiles.keys.toSet()
         return root.listFiles()
             ?.asSequence()
             ?.filter { file ->
                 file.isFile &&
-                    file.name != activeName &&
+                    file.name !in activeNames &&
                     file.name !in indexedNames &&
                     (file.name.endsWith(".partial") ||
                         file.name.endsWith(".orphan") ||
@@ -562,6 +760,7 @@ private class HardenedStorage(
             val overBudget = total > maximumBytes
             val belowReserve = available - anticipatedBytes < reserveBytes
             if (!expired && !overBudget && !(adaptiveRetention && belowReserve)) continue
+            if (!fileFor(record).isFile) continue
 
             deleteInternal(record)
             available = freeBytes()
@@ -601,6 +800,8 @@ private class HardenedStorage(
             "protectedBytes" to protectedBytes,
             "freeBytes" to free,
             "segmentCount" to validCount,
+            "pendingSeals" to pendingSeals,
+            "missingSealed" to missingSealedCount,
             "pressure" to pressure,
         )
     }
@@ -627,6 +828,10 @@ private class HardenedStorage(
 
     private fun deleteInternal(record: HardenedRecord) {
         val file = fileFor(record)
+        check(file.isFile) { "Recording missing; retain its evidence index" }
+        if (record.evidenceSequence > 0L) {
+            evidence.authorizeDeletion(record.evidenceMeta(), record.sealedClip(), "retention-or-user")
+        }
         val size = if (file.isFile) file.length() else 0L
         check(!file.exists() || file.delete()) { "Unable to delete recording" }
         index.delete(record.id)
@@ -863,6 +1068,12 @@ private object HardenedEncoders {
 private class HardenedSegmentWriter(
     private val storage: HardenedStorage,
     private val segmentSeconds: Int,
+    private val cameraId: String,
+    private val cameraRole: String,
+    private val sessionId: String,
+    private val choice: HardenedEncoderChoice,
+    private val orientation: Int,
+    private val onFailure: (String) -> Unit,
     private val onFinalized: (HardenedRecord) -> Unit,
 ) {
     private var format: MediaFormat? = null
@@ -903,6 +1114,7 @@ private class HardenedSegmentWriter(
         val mediaFormat = format ?: error("Encoder output format unavailable")
         val newMuxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
+            newMuxer.setOrientationHint(orientation)
             track = newMuxer.addTrack(mediaFormat)
             newMuxer.start()
         } catch (exception: Exception) {
@@ -956,7 +1168,7 @@ private class HardenedSegmentWriter(
         lastPts = info.presentationTimeUs
         samples++
         segmentBytes += info.size.toLong()
-        storage.updateActiveBytes(segmentBytes)
+        temporary?.let { storage.updateActiveBytes(it.name, segmentBytes) }
     }
 
     fun finish() {
@@ -991,7 +1203,7 @@ private class HardenedSegmentWriter(
             currentMuxer.release()
         }
         if (stopFailure != null) {
-            storage.endActive(preserveAsOrphan = true)
+            storage.endActive(partial?.name, preserveAsOrphan = true)
             throw stopFailure
         }
         if (!stopped || partial == null || segmentId == null || segmentStarted == null) {
@@ -1000,37 +1212,27 @@ private class HardenedSegmentWriter(
             } catch (_: Exception) {
                 false
             }
-            storage.endActive(preserveAsOrphan = !deleted)
+            storage.endActive(partial?.name, preserveAsOrphan = !deleted)
             return
         }
 
-        val destination = File(storage.root, "$segmentId.mp4")
-        check(!destination.exists()) { "Final recording already exists" }
-        if (!partial.renameTo(destination)) {
-            storage.endActive(preserveAsOrphan = true)
-            error("Unable to finalize recording segment")
-        }
-        storage.endActive(preserveAsOrphan = false)
         val record = HardenedRecord(
             id = segmentId,
-            fileName = destination.name,
+            fileName = partial.name,
             started = segmentStarted,
             ended = utcNow(),
-            bytes = destination.length(),
+            bytes = partial.length(),
             protected = shouldProtect,
+            cameraId = cameraId,
+            cameraRole = cameraRole,
+            sessionId = sessionId,
+            width = choice.width,
+            height = choice.height,
+            fps = choice.fps,
+            codec = choice.mime,
+            orientation = orientation,
         )
-        try {
-            storage.register(record)
-        } catch (exception: Exception) {
-            val orphan = File(storage.root, "$segmentId.orphan")
-            if (destination.renameTo(orphan)) {
-                storage.noteOrphan(orphan)
-            } else {
-                storage.noteOrphan(destination)
-            }
-            throw exception
-        }
-        onFinalized(record)
+        storage.queueSeal(record, partial, onFinalized, onFailure)
     }
 }
 
@@ -1073,7 +1275,7 @@ private class HardenedEngine(private val context: Context) {
     private var writer: HardenedSegmentWriter? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var captureConfig: HardenedCaptureConfig? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private var openAttempt = 0L
     private var reconnectAttempts = 0
     private var reconnectRunnable: Runnable? = null
@@ -1088,6 +1290,9 @@ private class HardenedEngine(private val context: Context) {
     private var previousFrameTime = 0L
     private var currentBitrate = 0
     private var bitrateReduced = false
+    private var captureOrientation = 0
+    private var captureSessionId = ""
+    private var dual: DualCapture? = null
 
     private fun <T> onUiThreadBlocking(operation: () -> T): T {
         if (Looper.myLooper() == Looper.getMainLooper()) return operation()
@@ -1146,23 +1351,77 @@ private class HardenedEngine(private val context: Context) {
         )
     }
 
-    fun cameras(): List<Map<String, Any?>> = HardenedCameraDiscovery(context).discover()
+    fun cameras(): List<Map<String, Any?>> {
+        val groups = if (Build.VERSION.SDK_INT >= 30) cameraManager.concurrentCameraIds else emptySet()
+        return HardenedCameraDiscovery(context).discover().map { camera ->
+            val id = camera["id"].toString()
+            camera + ("concurrentWith" to groups.filter { id in it }.flatten()
+                .filter { it != id }.distinct())
+        }
+    }
+
+    private fun role(id: String): String = when (
+        cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
+    ) {
+        CameraCharacteristics.LENS_FACING_FRONT -> "front"
+        CameraCharacteristics.LENS_FACING_BACK -> "rear"
+        else -> "external"
+    }
+
+    private fun orientation(args: Map<*, *>, displayRotation: Int = 0): Int {
+        val manual = args.intValue("rotation", 0, 0, 270)
+        if (!args.boolValue("autoRotation", manual == 0)) return (manual / 90) * 90
+        val characteristics = cameraManager.getCameraCharacteristics(args.stringValue("cameraId"))
+        val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: manual
+        val front = characteristics.get(CameraCharacteristics.LENS_FACING) ==
+            CameraCharacteristics.LENS_FACING_FRONT
+        val sign = if (front) 1 else -1
+        val degrees = (sensor - displayRotation * sign + 360) % 360
+        return (degrees / 90) * 90
+    }
+
+    private fun sealFailure(message: String) {
+        handler.post {
+            if (running.get()) {
+                fail(message)
+            } else {
+                state = "failed"
+                error = message
+                emit("recorder", status())
+                emit("storage", storage.status())
+            }
+        }
+    }
+
+    private fun segmentFinalized(record: HardenedRecord) {
+        handler.post {
+            emit("segment", record.map())
+            emit("storage", storage.status())
+            emit("recorder", status())
+        }
+    }
 
     fun status(): Map<String, Any?> = mapOf(
         "state" to state,
-        "encoder" to encoderChoice?.name,
+        "encoder" to (dual?.encoderLabel() ?: encoderChoice?.name),
         "error" to error,
         "codec" to when (encoderChoice?.mime) {
             HardenedContract.mimeHevc -> "hevc"
             HardenedContract.mimeAvc -> "avc"
             else -> "automatic"
         },
-        "bitrate" to currentBitrate,
-        "frames" to frames,
-        "bytes" to bytesWritten,
-        "fps" to measuredFps,
+        "bitrate" to (dual?.bitrate() ?: currentBitrate),
+        "frames" to (dual?.frames() ?: frames),
+        "bytes" to (dual?.bytes() ?: bytesWritten),
+        "fps" to (dual?.fps() ?: measuredFps),
+        "dual" to (dual != null),
+        "streams" to (dual?.status() ?: emptyList<Map<String, Any?>>()),
+        "width" to (captureConfig?.width ?: 0),
+        "height" to (captureConfig?.height ?: 0),
+        "orientation" to captureOrientation,
+        "pendingSeals" to storage.pending(),
         "texture" to textureEntry?.id(),
-        "hardware" to (encoderChoice != null),
+        "hardware" to (encoderChoice != null || dual != null),
         "preview" to (textureEntry != null),
         "started" to started,
     )
@@ -1331,6 +1590,15 @@ private class HardenedEngine(private val context: Context) {
         val record = mode != "previewOnly"
 
         configureStorage(args)
+        check(storage.pending() == 0) { "Wait for previous footage to finish sealing" }
+        if (record) storage.ensureEvidence()
+        val second = args.mapValue("secondary")
+        if (second.isNotEmpty()) {
+            check(record) { "Dual capture requires recording mode" }
+            check(Build.VERSION.SDK_INT >= 30) { "Concurrent recording requires Android 11 or newer" }
+            startDual(args, second)
+            return
+        }
         validateCameraFormat(cameraId, width, height, fps, record, preview)
 
         var configured: HardenedConfiguredEncoder? = null
@@ -1344,7 +1612,7 @@ private class HardenedEngine(private val context: Context) {
                 avcBitrate = args.intValue("avcBitrate", 3_000_000, 200_000, 30_000_000),
             )
             val anticipated = configured.choice.bitrate.toLong() * segmentSeconds / 8L
-            if (!storage.maintain(anticipated + HardenedContract.mib)) {
+            if (!storage.maintain(anticipated * 2L + HardenedContract.mib)) {
                 try {
                     configured.surface.release()
                 } catch (_: Exception) {
@@ -1373,6 +1641,8 @@ private class HardenedEngine(private val context: Context) {
         previousFrameTime = SystemClock.elapsedRealtime()
         currentBitrate = configured?.choice?.bitrate ?: 0
         bitrateReduced = false
+        captureSessionId = randomId()
+        captureOrientation = orientation(args, args.intValue("displayRotation", 0, 0, 270))
         captureConfig = HardenedCaptureConfig(
             cameraId,
             mode,
@@ -1391,11 +1661,9 @@ private class HardenedEngine(private val context: Context) {
                 encoderSurface = configured.surface
                 encoderChoice = configured.choice
                 writer = HardenedSegmentWriter(
-                    storage,
-                    segmentSeconds,
-                ) { recordInfo ->
-                    emit("segment", recordInfo.map())
-                }
+                    storage, segmentSeconds, cameraId, role(cameraId), captureSessionId,
+                    configured.choice, captureOrientation, ::sealFailure, ::segmentFinalized,
+                )
                 acquireWakeLock()
             }
 
@@ -1412,6 +1680,89 @@ private class HardenedEngine(private val context: Context) {
 
             val localAttempt = openCamera(localGeneration)
             armStartupTimeout(localGeneration, localAttempt)
+            handler.postDelayed(monitorRunnable, HardenedContract.monitorMs)
+            emit("recorder", status())
+        } catch (exception: Exception) {
+            stopInternal(failed = true, failureMessage = exception.message)
+            throw exception
+        }
+    }
+
+    @android.annotation.TargetApi(30)
+    private fun startDual(args: Map<*, *>, second: Map<*, *>) {
+        val primaryId = args.stringValue("cameraId")
+        val secondaryId = second.stringValue("cameraId")
+        check(primaryId != secondaryId && cameraManager.concurrentCameraIds.any {
+            primaryId in it && secondaryId in it
+        }) { "Selected cameras are not an Android-advertised concurrent pair" }
+        val preview = args.stringValue("mode") == "recordAndPreview"
+        fun spec(source: Map<*, *>, showPreview: Boolean): DualSpec {
+            val id = source.stringValue("cameraId")
+            val format = source.mapValue("format")
+            val width = format.intValue("width", 1280, 160, 3840)
+            val height = format.intValue("height", 720, 120, 2160)
+            val fps = format.intValue("fps", 20, 5, 30)
+            check(max(width, height) <= 1280 && min(width, height) <= 720) {
+                "Dual capture currently supports up to 720p per camera"
+            }
+            validateCameraFormat(id, width, height, fps, true, showPreview)
+            return DualSpec(
+                id, role(id), width, height, fps,
+                source.stringValue("codec", "automatic"),
+                source.intValue("hevcBitrate", 1_800_000, 200_000, 8_000_000),
+                source.intValue("avcBitrate", 3_000_000, 200_000, 12_000_000),
+                orientation(source, args.intValue("displayRotation", 0, 0, 270)), showPreview,
+            )
+        }
+        val firstSpec = spec(args, preview)
+        val secondSpec = spec(second, false)
+        captureSessionId = randomId()
+        captureOrientation = firstSpec.rotation
+        generation++
+        val currentGeneration = generation
+        state = "starting"
+        error = null
+        started = utcNow()
+        frames = 0L
+        bytesWritten = 0L
+        measuredFps = 0.0
+        currentBitrate = 0
+        captureConfig = HardenedCaptureConfig(
+            primaryId, args.stringValue("mode"), firstSpec.width, firstSpec.height,
+            firstSpec.fps, false, args.boolValue("thermalProtection", true),
+            args.boolValue("adaptiveQuality", true),
+        )
+        running.set(true)
+        try {
+            acquireWakeLock()
+            if (preview) {
+                val registry = textureRegistry ?: error("Flutter texture registry unavailable")
+                val entry = onUiThreadBlocking { registry.createSurfaceTexture() }
+                textureEntry = entry
+                previewSurface = onUiThreadBlocking {
+                    val surface = entry.surfaceTexture()
+                    surface.setDefaultBufferSize(firstSpec.width, firstSpec.height)
+                    Surface(surface)
+                }
+            }
+            val coordinator = DualCapture(
+                context, handler, storage, listOf(firstSpec, secondSpec), previewSurface,
+                args.intValue("segmentSeconds", 60, 30, 300), captureSessionId,
+                ::segmentFinalized, ::sealFailure,
+                onReady = {
+                    if (running.get() && generation == currentGeneration) {
+                        state = "recording"
+                        emit("recorder", status())
+                    }
+                },
+                onError = { message ->
+                    handler.post {
+                        if (running.get() && generation == currentGeneration) fail(message)
+                    }
+                },
+            )
+            dual = coordinator
+            coordinator.start()
             handler.postDelayed(monitorRunnable, HardenedContract.monitorMs)
             emit("recorder", status())
         } catch (exception: Exception) {
@@ -1509,7 +1860,11 @@ private class HardenedEngine(private val context: Context) {
                         return
                     }
                     camera = device
-                    createSession(device, localGeneration, localAttempt)
+                    try {
+                        createSession(device, localGeneration, localAttempt)
+                    } catch (exception: Exception) {
+                        fail("Camera session setup: " + exception.message)
+                    }
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -1688,7 +2043,7 @@ private class HardenedEngine(private val context: Context) {
                 previousFrames = frames
                 previousFrameTime = current
 
-                if (encoder != null && !storage.maintain()) {
+                if ((encoder != null || dual != null) && !storage.maintain()) {
                     fail("Storage reserve exhausted")
                     return
                 }
@@ -1700,6 +2055,9 @@ private class HardenedEngine(private val context: Context) {
                     return
                 }
                 reduceBitrateIfNeeded(thermal, storageSnapshot["pressure"]?.toString())
+                if (config?.adaptiveQuality == true &&
+                    (thermal == "hot" || storageSnapshot["pressure"] in setOf("severe", "critical"))
+                ) dual?.reduceBitrates()
                 emit("recorder", status())
                 emit("storage", storageSnapshot)
                 emit("telemetry", telemetry())
@@ -1716,7 +2074,7 @@ private class HardenedEngine(private val context: Context) {
 
     private fun stopInternal(failed: Boolean, failureMessage: String?) {
         val wasRunning = running.getAndSet(false)
-        if (!wasRunning && !failed && state == "failed") {
+        if (!wasRunning && !failed && state in setOf("failed", "idle")) {
             return
         }
         generation++
@@ -1749,6 +2107,14 @@ private class HardenedEngine(private val context: Context) {
         camera = null
 
         var finalizationError: String? = null
+        dual?.let {
+            try {
+                it.stop()
+            } catch (exception: Exception) {
+                finalizationError = "Dual camera finalization: " + exception.message
+            }
+        }
+        dual = null
         val activeEncoder = encoder
         if (activeEncoder != null) {
             var eosSeen = false
@@ -1827,26 +2193,55 @@ private class HardenedEngine(private val context: Context) {
         emit("storage", storage.status())
     }
 
+    fun finishServiceWhenSealed() {
+        val epoch = generation
+        fun attempt() {
+            if (generation != epoch || running.get()) return
+            if (storage.pending() > 0) {
+                handler.postDelayed({ attempt() }, 250L)
+            } else {
+                main.post {
+                    if (generation == epoch && !running.get()) {
+                        context.stopService(Intent(context, DriveRecordingService::class.java))
+                    }
+                }
+            }
+        }
+        attempt()
+    }
+
     private fun fail(message: String) {
         Log.e(HardenedContract.logTag, message)
         error = message
         stopInternal(failed = true, failureMessage = message)
-        context.stopService(Intent(context, DriveRecordingService::class.java))
+        finishServiceWhenSealed()
     }
 
     fun protectIncident() {
         check(state == "recording") { "No active recording" }
         writer?.protectCurrentAndNext()
-        storage.latest()?.let {
-            storage.setProtected(it.id, true)
-        }
+        dual?.protectIncident()
+        storage.protectLatestPerCamera(captureSessionId)
     }
 
     fun recordings(): List<Map<String, Any>> = storage.list().map(HardenedRecord::map)
 
     fun protect(id: String, value: Boolean) = storage.setProtected(id, value)
     fun delete(id: String) = storage.delete(id)
-    fun path(id: String): String = storage.path(id)
+    fun path(id: String): String {
+        check(!running.get()) { "Stop capture before playback or export" }
+        return storage.prepareMedia(id, false).absolutePath
+    }
+
+    fun verifyEvidence(id: String): Map<String, Any> {
+        check(!running.get()) { "Stop capture before evidence verification" }
+        return storage.verifyEvidence(id)
+    }
+
+    fun prepareMedia(id: String, bundle: Boolean): File {
+        check(!running.get()) { "Stop capture before playback or export" }
+        return storage.prepareMedia(id, bundle)
+    }
 
     fun verified(id: String) {
         storage.setVerified(id)
@@ -1855,6 +2250,350 @@ private class HardenedEngine(private val context: Context) {
     fun maintenance(args: Map<*, *>) {
         configureStorage(args)
         check(storage.maintain()) { "Storage policy cannot be satisfied" }
+    }
+}
+
+
+private data class DualSpec(
+    val id: String,
+    val role: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val codec: String,
+    val hevcBitrate: Int,
+    val avcBitrate: Int,
+    val rotation: Int,
+    val preview: Boolean,
+)
+
+/**
+ * One worker serializes Camera2 callbacks, per-camera codec drains and session
+ * transitions. The evidence worker handles finalized files independently.
+ * Both cameras open before either session is configured.
+ */
+@android.annotation.TargetApi(30)
+private class DualCapture(
+    context: Context,
+    private val handler: Handler,
+    private val storage: HardenedStorage,
+    specs: List<DualSpec>,
+    private val preview: Surface?,
+    private val segmentSeconds: Int,
+    private val sessionId: String,
+    private val onFinalized: (HardenedRecord) -> Unit,
+    private val onSealFailure: (String) -> Unit,
+    private val onReady: () -> Unit,
+    private val onError: (String) -> Unit,
+) {
+    private val app = context.applicationContext
+    private val manager = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+    private inner class Pipe(val spec: DualSpec) {
+        var configured: HardenedConfiguredEncoder? = null
+        var device: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var sessionConfig: SessionConfiguration? = null
+        var writer: HardenedSegmentWriter? = null
+        var frames = 0L
+        var bytes = 0L
+        var currentBitrate = 0
+        var fps = 0.0
+        var oldFrames = 0L
+        var oldTime = 0L
+        var lastFrameAt = 0L
+        var eos = false
+    }
+
+    private val pipes = specs.map { Pipe(it) }
+    private var active = false
+    private var failed = false
+    private var sessionsStarted = false
+    private var ready = false
+    private var reduced = false
+
+    fun frames(): Long = pipes.sumOf { it.frames }
+    fun bytes(): Long = pipes.sumOf { it.bytes }
+    fun bitrate(): Int = pipes.sumOf { it.currentBitrate }
+    fun fps(): Double = pipes.sumOf { it.fps }
+    fun encoderLabel(): String = pipes.mapNotNull { it.configured?.choice?.name }.joinToString(" + ")
+
+    fun status(): List<Map<String, Any?>> = pipes.map {
+        mapOf(
+            "cameraId" to it.spec.id,
+            "role" to it.spec.role,
+            "frames" to it.frames,
+            "bytes" to it.bytes,
+            "fps" to it.fps,
+            "bitrate" to it.currentBitrate,
+            "codec" to it.configured?.choice?.mime,
+            "width" to it.spec.width,
+            "height" to it.spec.height,
+            "orientation" to it.spec.rotation,
+            "preview" to it.spec.preview,
+        )
+    }
+
+    private fun fail(message: String) {
+        if (!active || failed) return
+        failed = true
+        onError(message)
+    }
+
+    private val timeout = Runnable {
+        if (active && !ready) fail("Both cameras did not deliver video before the startup deadline")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        check(pipes.size == 2 && pipes[0].spec.id != pipes[1].spec.id)
+        check(app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            "Camera permission missing"
+        }
+        check(manager.concurrentCameraIds.any { group -> pipes.all { it.spec.id in group } }) {
+            "Camera pair is not advertised as concurrent"
+        }
+        active = true
+        val now = SystemClock.elapsedRealtime()
+        // Allocate both encoders first; never open one camera and silently
+        // downgrade the request if the second encoder cannot be allocated.
+        for (pipe in pipes) {
+            val spec = pipe.spec
+            val configured = HardenedEncoders.configure(
+                spec.codec, spec.width, spec.height, spec.fps,
+                spec.hevcBitrate, spec.avcBitrate,
+            )
+            pipe.configured = configured
+            pipe.currentBitrate = configured.choice.bitrate
+            pipe.oldTime = now
+            pipe.lastFrameAt = now
+            pipe.writer = HardenedSegmentWriter(
+                storage, segmentSeconds, spec.id, spec.role, sessionId,
+                configured.choice, spec.rotation, onSealFailure, onFinalized,
+            )
+            val surfaces = arrayListOf(configured.surface)
+            if (spec.preview) surfaces.add(preview ?: error("Primary preview surface missing"))
+            pipe.sessionConfig = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                surfaces.map { OutputConfiguration(it) },
+                java.util.concurrent.Executor { command -> handler.post(command) },
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (!active || failed) {
+                            session.close()
+                            return
+                        }
+                        pipe.session = session
+                        if (!sessionsStarted && pipes.all { it.session != null }) {
+                            try {
+                                sessionsStarted = true
+                                for (item in pipes) beginRepeating(item)
+                                handler.post(drainTask)
+                            } catch (exception: Exception) {
+                                fail("Dual capture request: " + exception.message)
+                            }
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        session.close()
+                        fail("Concurrent output configuration rejected for " + spec.role)
+                    }
+                },
+            )
+        }
+        val anticipated = bitrate().toLong() * segmentSeconds / 8L
+        check(storage.maintain(anticipated * 2L + 2L * HardenedContract.mib)) {
+            "Insufficient storage for two encrypted recording streams"
+        }
+        val configs = pipes.associate { it.spec.id to checkNotNull(it.sessionConfig) }.toMutableMap()
+        check(manager.isConcurrentSessionConfigurationSupported(configs)) {
+            "This camera pair cannot support the selected streams. Try lower quality or Record only."
+        }
+        handler.postDelayed(timeout, 20_000L)
+        for (pipe in pipes) {
+            check(app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                "Camera permission revoked"
+            }
+            manager.openCamera(pipe.spec.id, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    if (!active || failed) {
+                        device.close()
+                        return
+                    }
+                    pipe.device = device
+                    if (pipes.all { it.device != null }) {
+                        try {
+                            // The all-open barrier is essential for concurrent Camera2.
+                            for (item in pipes) {
+                                checkNotNull(item.device).createCaptureSession(checkNotNull(item.sessionConfig))
+                            }
+                        } catch (exception: Exception) {
+                            fail("Dual camera session: " + exception.message)
+                        }
+                    }
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    fail("Camera disconnected: " + pipe.spec.role)
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    fail("Camera " + pipe.spec.role + " failed: " + error)
+                }
+            }, handler)
+        }
+    }
+
+    private fun beginRepeating(pipe: Pipe) {
+        val spec = pipe.spec
+        val request = checkNotNull(pipe.device).createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+        request.addTarget(checkNotNull(pipe.configured).surface)
+        if (spec.preview) request.addTarget(checkNotNull(preview))
+        val characteristics = manager.getCameraCharacteristics(spec.id)
+        val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val range = ranges?.filter { spec.fps in it.lower..it.upper }
+            ?.minByOrNull { (it.upper - it.lower) * 1000 + it.upper - spec.fps }
+        if (range != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+        val focus = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        if (focus?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true) {
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+        checkNotNull(pipe.session).setRepeatingRequest(request.build(), null, handler)
+    }
+
+    private fun drain(pipe: Pipe, timeoutUs: Long, rotate: Boolean) {
+        val codec = pipe.configured?.codec ?: return
+        val info = MediaCodec.BufferInfo()
+        for (i in 0 until 48) {
+            when (val output = codec.dequeueOutputBuffer(info, if (i == 0) timeoutUs else 0L)) {
+                MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> pipe.writer?.setFormat(codec.outputFormat)
+                else -> if (output >= 0) {
+                    try {
+                        val buffer = codec.getOutputBuffer(output)
+                        if (buffer != null && info.size > 0 &&
+                            info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                        ) {
+                            checkNotNull(pipe.writer).write(buffer, info)
+                            pipe.frames++
+                            pipe.bytes += info.size.toLong()
+                            pipe.lastFrameAt = SystemClock.elapsedRealtime()
+                        }
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) pipe.eos = true
+                    } finally {
+                        codec.releaseOutputBuffer(output, false)
+                    }
+                    if (pipe.eos) break
+                }
+            }
+        }
+        if (rotate && pipe.writer?.requestSyncFrameIfDue() == true) {
+            try {
+                codec.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Dual sync-frame request rejected", exception)
+            }
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - pipe.oldTime >= 1000L) {
+            pipe.fps = (pipe.frames - pipe.oldFrames) * 1000.0 / (now - pipe.oldTime)
+            pipe.oldFrames = pipe.frames
+            pipe.oldTime = now
+        }
+    }
+
+    private val drainTask = object : Runnable {
+        override fun run() {
+            if (!active || failed) return
+            try {
+                for (pipe in pipes) drain(pipe, 0, true)
+                if (!ready && pipes.all { it.frames > 0L }) {
+                    ready = true
+                    handler.removeCallbacks(timeout)
+                    onReady()
+                }
+                if (ready && pipes.any { SystemClock.elapsedRealtime() - it.lastFrameAt > 15_000L }) {
+                    fail("A concurrent camera stopped delivering frames")
+                    return
+                }
+                handler.postDelayed(this, 5L)
+            } catch (exception: Exception) {
+                fail("Dual encoder drain: " + exception.message)
+            }
+        }
+    }
+
+    fun reduceBitrates() {
+        if (reduced) return
+        reduced = true
+        for (pipe in pipes) {
+            val target = max(300_000, (pipe.currentBitrate * 0.75).toInt())
+            try {
+                pipe.configured?.codec?.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target)
+                })
+                pipe.currentBitrate = target
+            } catch (exception: Exception) {
+                Log.w(HardenedContract.logTag, "Dual adaptive bitrate rejected", exception)
+            }
+        }
+    }
+
+    fun protectIncident() {
+        for (pipe in pipes) pipe.writer?.protectCurrentAndNext()
+    }
+
+    fun stop() {
+        active = false
+        handler.removeCallbacks(timeout)
+        handler.removeCallbacks(drainTask)
+        // Stop both cameras before draining either encoder.
+        for (pipe in pipes) {
+            try { pipe.session?.stopRepeating() } catch (_: Exception) {}
+            try { pipe.session?.close() } catch (_: Exception) {}
+            pipe.session = null
+            try { pipe.device?.close() } catch (_: Exception) {}
+            pipe.device = null
+        }
+        val failures = ArrayList<String>()
+        for (pipe in pipes) {
+            try {
+                pipe.configured?.codec?.signalEndOfInputStream()
+            } catch (exception: Exception) {
+                failures.add(pipe.spec.role + " EOS: " + exception.message)
+            }
+        }
+        val deadline = SystemClock.elapsedRealtime() + 3000L
+        while (SystemClock.elapsedRealtime() < deadline &&
+            pipes.any { it.configured != null && !it.eos }
+        ) {
+            for (pipe in pipes) {
+                if (pipe.configured == null || pipe.eos) continue
+                try {
+                    drain(pipe, 2000L, false)
+                } catch (exception: Exception) {
+                    pipe.eos = true
+                    failures.add(pipe.spec.role + " drain: " + exception.message)
+                }
+            }
+        }
+        for (pipe in pipes) {
+            if (pipe.configured != null && !pipe.eos) failures.add(pipe.spec.role + " EOS timeout")
+            try { pipe.writer?.finish() } catch (exception: Exception) {
+                failures.add(pipe.spec.role + " finalization: " + exception.message)
+            }
+            pipe.writer = null
+            try { pipe.configured?.codec?.stop() } catch (_: Exception) {}
+            try { pipe.configured?.codec?.release() } catch (_: Exception) {}
+            try { pipe.configured?.surface?.release() } catch (_: Exception) {}
+            pipe.configured = null
+        }
+        if (failures.isNotEmpty()) error(failures.joinToString("; "))
     }
 }
 
@@ -1926,10 +2665,7 @@ class DriveRecordingService : Service() {
             val engine = HardenedRuntime.engine(this)
             engine.handler.post {
                 engine.stop()
-                Handler(Looper.getMainLooper()).post {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+                engine.finishServiceWhenSealed()
             }
             return START_NOT_STICKY
         }
@@ -1957,6 +2693,7 @@ class MainActivity : FlutterActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
+    private var pendingSave: Pair<File, MethodChannel.Result>? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -2024,6 +2761,10 @@ class MainActivity : FlutterActivity() {
             "storage" -> async("storage status", result, engine::storageStatus)
 
             "start" -> {
+                @Suppress("DEPRECATION")
+                val displayRotation = windowManager.defaultDisplay.rotation * 90
+                val startArgs = args.entries.associate { it.key.toString() to it.value }.toMutableMap()
+                startArgs["displayRotation"] = displayRotation
                 val serviceIntent = Intent(this, DriveRecordingService::class.java)
                 try {
                     if (Build.VERSION.SDK_INT >= 26) {
@@ -2038,11 +2779,11 @@ class MainActivity : FlutterActivity() {
                         "start capture",
                         result,
                         {
-                            engine.start(args)
+                            engine.start(startArgs)
                             engine.status()
                         },
                         onFailure = {
-                            stopService(serviceIntent)
+                            engine.handler.post { engine.finishServiceWhenSealed() }
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         },
                     )
@@ -2057,8 +2798,8 @@ class MainActivity : FlutterActivity() {
 
             "stop" -> async("stop capture", result, {
                 engine.stop()
+                engine.finishServiceWhenSealed()
                 main.post {
-                    stopService(Intent(this, DriveRecordingService::class.java))
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
                 engine.status()
@@ -2084,6 +2825,10 @@ class MainActivity : FlutterActivity() {
             "mediaPath" -> async("resolve recording", result, {
                 mapOf("path" to engine.path(args.stringValue("id")))
             })
+            "verifyEvidence" -> async("verify evidence", result, {
+                engine.verifyEvidence(args.stringValue("id"))
+            })
+            "mediaAction" -> handleMediaAction(args, result)
             "verified" -> async("mark verified", result, {
                 engine.verified(args.stringValue("id"))
                 mapOf("ok" to true)
@@ -2092,10 +2837,147 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+
+    private fun handleMediaAction(args: Map<*, *>, result: MethodChannel.Result) {
+        val action = args.stringValue("action")
+        if (action !in setOf("play", "share", "save", "shareEvidence", "saveEvidence")) {
+            result.error("NAZA_CAM_ERROR", "Unknown media action", null)
+            return
+        }
+        if (pendingSave != null) {
+            result.error("NAZA_CAM_ERROR", "Another export is pending", null)
+            return
+        }
+        val bundle = action.endsWith("Evidence")
+        val type = if (bundle) "application/zip" else "video/mp4"
+        engine.handler.post {
+            try {
+                val file = engine.prepareMedia(args.stringValue("id"), bundle)
+                main.post {
+                    try {
+                        when (action) {
+                            "play" -> {
+                                startActivity(Intent(this, NazaPlaybackActivity::class.java)
+                                    .putExtra("path", file.absolutePath))
+                                result.success(mapOf("ok" to true))
+                            }
+                            "share", "shareEvidence" -> {
+                                val uri = FileProvider.getUriForFile(
+                                    this, packageName + ".media", file,
+                                )
+                                val send = Intent(Intent.ACTION_SEND).apply {
+                                    setType(type)
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = android.content.ClipData.newRawUri(file.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(send, "Share Naza Cam recording"))
+                                result.success(mapOf("ok" to true))
+                            }
+                            else -> {
+                                pendingSave = Pair(file, result)
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                    setType(type)
+                                    putExtra(Intent.EXTRA_TITLE, file.name)
+                                }, 7402)
+                            }
+                        }
+                    } catch (exception: Exception) {
+                        pendingSave = null
+                        file.parentFile?.deleteRecursively()
+                        result.error("NAZA_CAM_ERROR", "Open/export: " + exception.message, null)
+                    }
+                }
+            } catch (exception: Exception) {
+                main.post { result.error("NAZA_CAM_ERROR", "Prepare media: " + exception.message, null) }
+            }
+        }
+    }
+
+    @Deprecated("Activity results used by the Android document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 7402) return
+        val pending = pendingSave ?: return
+        pendingSave = null
+        val uri = data?.data
+        if (resultCode != android.app.Activity.RESULT_OK || uri == null) {
+            pending.first.parentFile?.deleteRecursively()
+            pending.second.success(mapOf("ok" to false))
+            return
+        }
+        engine.handler.post {
+            try {
+                val output = contentResolver.openOutputStream(uri, "w")
+                    ?: error("Destination provider refused the export")
+                output.use { stream -> pending.first.inputStream().use { it.copyTo(stream) } }
+                main.post { pending.second.success(mapOf("ok" to true)) }
+            } catch (exception: Exception) {
+                main.post { pending.second.error("NAZA_CAM_ERROR", "Save failed: " + exception.message, null) }
+            } finally {
+                pending.first.parentFile?.deleteRecursively()
+            }
+        }
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
         engine.detachFlutter()
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+}
+
+
+/** Local playback of a verified, user-requested cache copy; no network URI. */
+class NazaPlaybackActivity : android.app.Activity() {
+    private var video: android.widget.VideoView? = null
+    private var staged: File? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        try {
+            val root = File(cacheDir, "naza-exports").canonicalFile
+            val path = intent.getStringExtra("path") ?: error("Missing recording")
+            val file = File(path).canonicalFile
+            check(file.path.startsWith(root.path + File.separator) &&
+                file.isFile && file.extension == "mp4") { "Invalid playback file" }
+            staged = file
+            val frame = android.widget.FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+            val view = android.widget.VideoView(this)
+            video = view
+            frame.addView(view, android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.view.Gravity.CENTER,
+            ))
+            setContentView(frame)
+            val controls = android.widget.MediaController(this)
+            controls.setAnchorView(view)
+            view.setMediaController(controls)
+            view.setOnErrorListener { _, _, _ ->
+                android.widget.Toast.makeText(this, "Unable to decode this video on the device", android.widget.Toast.LENGTH_LONG).show()
+                finish()
+                true
+            }
+            view.setVideoPath(file.absolutePath)
+            view.start()
+        } catch (exception: Exception) {
+            android.widget.Toast.makeText(this, exception.message, android.widget.Toast.LENGTH_LONG).show()
+            finish()
+        }
+    }
+
+    override fun onPause() {
+        video?.pause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        video?.stopPlayback()
+        if (isFinishing) staged?.parentFile?.deleteRecursively()
+        super.onDestroy()
     }
 }

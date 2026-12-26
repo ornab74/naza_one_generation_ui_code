@@ -37,6 +37,21 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".NazaPlaybackActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.media"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/naza_media_paths" />
+        </provider>
+
         <service
             android:name=".DriveRecordingService"
             android:exported="false"

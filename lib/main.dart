@@ -21,7 +21,7 @@ import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 abstract final class App {
   static const name = 'Naza Cam';
-  static const version = '1.0.3';
+  static const version = '1.2.0';
 
   static const nativeChannel = 'naza.cam/native';
   static const eventChannel = 'naza.cam/events';
@@ -311,6 +311,7 @@ class CameraInput {
   final bool preview;
 
   final List<VideoFormat> formats;
+  final List<String> concurrentWith;
 
   const CameraInput({
     required this.id,
@@ -321,6 +322,7 @@ class CameraInput {
     required this.recording,
     required this.preview,
     required this.formats,
+    this.concurrentWith = const [],
   });
 
   factory CameraInput.fromJson(Map<String, dynamic> json) {
@@ -332,6 +334,9 @@ class CameraInput {
       rearFacing: json['rearFacing'] == true,
       recording: json['recordingSupported'] == true,
       preview: json['previewSupported'] == true,
+      concurrentWith: (json['concurrentWith'] as List? ?? [])
+          .map((id) => id.toString())
+          .toList(),
       formats: (json['formats'] as List? ?? [])
           .whereType<Map>()
           .map((e) => VideoFormat.fromJson(asMap(e)))
@@ -369,6 +374,7 @@ class CameraProfile {
   final int customBitrateKbps;
 
   final int rotation;
+  final bool autoRotation;
   final bool mirrorHorizontal;
   final bool mirrorVertical;
   final bool reconnect;
@@ -380,6 +386,7 @@ class CameraProfile {
     this.quality = Quality.balanced,
     this.customBitrateKbps = 1800,
     this.rotation = 0,
+    this.autoRotation = true,
     this.mirrorHorizontal = true,
     this.mirrorVertical = false,
     this.reconnect = true,
@@ -393,6 +400,8 @@ class CameraProfile {
       quality: enumValue(Quality.values, json['quality'], Quality.balanced),
       customBitrateKbps: asInt(json['customBitrateKbps'], 1800, 200, 30000),
       rotation: asInt(json['rotation'], 0, 0, 270) ~/ 90 * 90,
+      autoRotation: json['autoRotation'] == true ||
+          (json['autoRotation'] == null && asInt(json['rotation'], 0) == 0),
       mirrorHorizontal: json['mirrorHorizontal'] != false,
       mirrorVertical: json['mirrorVertical'] == true,
       reconnect: json['reconnect'] != false,
@@ -406,6 +415,7 @@ class CameraProfile {
     'quality': quality.name,
     'customBitrateKbps': customBitrateKbps,
     'rotation': rotation,
+    'autoRotation': autoRotation,
     'mirrorHorizontal': mirrorHorizontal,
     'mirrorVertical': mirrorVertical,
     'reconnect': reconnect,
@@ -422,6 +432,7 @@ class CameraProfile {
 
 class Settings {
   final String? cameraId;
+  final String? secondaryCameraId;
 
   final CaptureMode mode;
 
@@ -441,6 +452,7 @@ class Settings {
 
   const Settings({
     this.cameraId,
+    this.secondaryCameraId,
     this.mode = CaptureMode.recordOnly,
     this.storageBytes = 16 * App.gib,
     this.reserveBytes = 2 * App.gib,
@@ -458,6 +470,7 @@ class Settings {
   factory Settings.fromJson(Map<String, dynamic> json) {
     return Settings(
       cameraId: json['cameraId']?.toString(),
+      secondaryCameraId: json['secondaryCameraId']?.toString(),
       mode: enumValue(CaptureMode.values, json['mode'], CaptureMode.recordOnly),
       storageBytes: asInt(
         json['storageBytes'],
@@ -485,6 +498,7 @@ class Settings {
 
   Map<String, dynamic> toJson() => {
     'cameraId': cameraId,
+    'secondaryCameraId': secondaryCameraId,
     'mode': mode.name,
     'storageBytes': storageBytes,
     'reserveBytes': reserveBytes,
@@ -725,6 +739,8 @@ class StorageStatus {
   final int protected;
   final int free;
   final int count;
+  final int pendingSeals;
+  final int missingSealed;
 
   final DiskPressure pressure;
 
@@ -733,6 +749,8 @@ class StorageStatus {
     this.protected = 0,
     this.free = -1,
     this.count = 0,
+    this.pendingSeals = 0,
+    this.missingSealed = 0,
     this.pressure = DiskPressure.unknown,
   });
 
@@ -742,6 +760,8 @@ class StorageStatus {
       protected: asInt(json['protectedBytes'], 0),
       free: asInt(json['freeBytes'], -1, -1),
       count: asInt(json['segmentCount'], 0),
+      pendingSeals: asInt(json['pendingSeals'], 0),
+      missingSealed: asInt(json['missingSealed'], 0),
       pressure: enumValue(
         DiskPressure.values,
         json['pressure'],
@@ -770,6 +790,12 @@ class RecorderStatus {
   final double fps;
 
   final int? texture;
+  final int width;
+  final int height;
+  final int orientation;
+  final bool dual;
+  final int pendingSeals;
+  final List<Map<String, dynamic>> streams;
 
   final bool hardware;
   final bool preview;
@@ -786,6 +812,12 @@ class RecorderStatus {
     this.bytes = 0,
     this.fps = 0,
     this.texture,
+    this.width = 0,
+    this.height = 0,
+    this.orientation = 0,
+    this.dual = false,
+    this.pendingSeals = 0,
+    this.streams = const [],
     this.hardware = false,
     this.preview = false,
     this.started,
@@ -806,6 +838,15 @@ class RecorderStatus {
       bytes: asInt(json['bytes'], 0),
       fps: asDouble(json['fps']) ?? 0,
       texture: (json['texture'] as num?)?.toInt(),
+      width: asInt(json['width'], 0),
+      height: asInt(json['height'], 0),
+      orientation: asInt(json['orientation'], 0, 0, 270),
+      dual: json['dual'] == true,
+      pendingSeals: asInt(json['pendingSeals'], 0),
+      streams: (json['streams'] as List? ?? [])
+          .whereType<Map>()
+          .map(asMap)
+          .toList(),
       hardware: json['hardware'] == true,
       preview: json['preview'] == true,
       started: DateTime.tryParse(json['started']?.toString() ?? ''),
@@ -833,6 +874,13 @@ class Recording {
 
   final bool protected;
   final bool verified;
+  final String cameraId;
+  final String cameraRole;
+  final String sessionId;
+  final int evidenceSequence;
+  final String videoSha256;
+
+  bool get sealed => evidenceSequence > 0;
 
   const Recording({
     required this.id,
@@ -842,6 +890,11 @@ class Recording {
     required this.bytes,
     required this.protected,
     required this.verified,
+    this.cameraId = '',
+    this.cameraRole = 'unknown',
+    this.sessionId = '',
+    this.evidenceSequence = 0,
+    this.videoSha256 = '',
   });
 
   factory Recording.fromJson(Map<String, dynamic> json) {
@@ -853,6 +906,11 @@ class Recording {
       bytes: asInt(json['bytes'], 0),
       protected: json['protected'] == true,
       verified: json['verified'] == true,
+      cameraId: json['cameraId']?.toString() ?? '',
+      cameraRole: json['cameraRole']?.toString() ?? 'unknown',
+      sessionId: json['sessionId']?.toString() ?? '',
+      evidenceSequence: asInt(json['evidenceSequence'], 0),
+      videoSha256: json['videoSha256']?.toString() ?? '',
     );
   }
 }
@@ -1111,6 +1169,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
   bool gpsSupported = false;
 
   String? error;
+  String? notice;
 
   Timer? monitor;
   StreamSubscription<Map<String, dynamic>>? events;
@@ -1135,6 +1194,17 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     return profiles[selected.id] ?? CameraProfile(cameraId: selected.id);
   }
 
+  List<CameraInput> get concurrentCandidates {
+    final selected = camera;
+    if (selected == null) return [];
+    return cameras
+        .where((item) =>
+            item.id != selected.id &&
+            item.recording &&
+            selected.concurrentWith.contains(item.id))
+        .toList();
+  }
+
   void refresh() {
     notifyListeners();
   }
@@ -1143,6 +1213,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     return serial.run(() async {
       busy = true;
       error = null;
+      notice = null;
       refresh();
 
       try {
@@ -1280,47 +1351,81 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
-  Map<String, dynamic> recordingConfiguration() {
-    final selected = camera;
-    final selectedProfile = profile;
-
-    if (selected == null || selectedProfile == null) {
-      throw StateError('Select a camera first');
-    }
-
+  Map<String, dynamic> cameraConfiguration(
+    CameraInput selected,
+    CameraProfile selectedProfile,
+    CaptureMode mode,
+    bool dual,
+  ) {
+    final candidates = dual
+        ? selected.formats.where((format) =>
+            math.max(format.width, format.height) <= 1280 &&
+            math.min(format.width, format.height) <= 720 &&
+            format.fps <= 30).toList()
+        : selected.formats;
+    final requiresPreview = mode != CaptureMode.recordOnly;
     VideoFormat? format;
-    final requiresPreview = settings.mode != CaptureMode.recordOnly;
-
-    if (selectedProfile.formatId != null) {
-      for (final candidate in selected.formats) {
-        if (candidate.id == selectedProfile.formatId &&
-            (!requiresPreview || candidate.previewSupported)) {
-          format = candidate;
-          break;
-        }
+    for (final candidate in candidates) {
+      if (candidate.id == selectedProfile.formatId &&
+          (!requiresPreview || candidate.previewSupported)) {
+        format = candidate;
+        break;
       }
     }
-
     final preset = qualityProfiles[selectedProfile.quality];
-    final target = preset?.format ?? const VideoFormat(1280, 720, 25);
-    format ??= chooseCameraFormat(selected.formats, target, settings.mode);
-
+    var target = preset?.format ?? const VideoFormat(1280, 720, 25);
+    if (dual && (target.width > 1280 || target.height > 720)) {
+      target = const VideoFormat(1280, 720, 25);
+    }
+    format ??= chooseCameraFormat(candidates, target, mode);
     final bitrate = selectedProfile.quality == Quality.custom
         ? selectedProfile.customBitrateKbps * 1000
         : null;
-
     return {
       'cameraId': selected.id,
-      'mode': settings.mode.name,
+      'mode': mode.name,
       'codec': selectedProfile.codec.name,
       'quality': selectedProfile.quality.name,
       'format': format.toJson(),
       'hevcBitrate': bitrate ?? preset?.hevcBitrate ?? 1800000,
       'avcBitrate': bitrate ?? preset?.avcBitrate ?? 3000000,
       'rotation': selectedProfile.rotation,
+      'autoRotation': selectedProfile.autoRotation,
       'mirrorHorizontal': selectedProfile.mirrorHorizontal,
       'mirrorVertical': selectedProfile.mirrorVertical,
       'reconnect': selectedProfile.reconnect,
+    };
+  }
+
+  Map<String, dynamic> recordingConfiguration() {
+    final selected = camera;
+    final selectedProfile = profile;
+    if (selected == null || selectedProfile == null) {
+      throw StateError('Select a camera first');
+    }
+    final secondaryId = settings.secondaryCameraId;
+    final dual = secondaryId != null;
+    Map<String, dynamic>? second;
+    if (dual) {
+      if (settings.mode == CaptureMode.previewOnly) {
+        throw StateError('Choose a recording mode for two cameras.');
+      }
+      final matches = concurrentCandidates.where((c) => c.id == secondaryId);
+      if (matches.isEmpty) {
+        throw StateError(
+          'The second camera is unavailable or not a supported concurrent pair.',
+        );
+      }
+      final secondary = matches.first;
+      final secondaryProfile = profiles[secondary.id] ??
+          CameraProfile(cameraId: secondary.id);
+      second = cameraConfiguration(
+        secondary, secondaryProfile, CaptureMode.recordOnly, true,
+      );
+    }
+    return {
+      ...cameraConfiguration(selected, selectedProfile, settings.mode, dual),
+      if (second != null) 'secondary': second,
       'segmentSeconds': settings.segmentSeconds,
       'storageBytes': settings.storageBytes,
       'reserveBytes': settings.reserveBytes,
@@ -1337,6 +1442,9 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> start() {
     return operation(() async {
       if (recorder.active) return;
+      if (recorder.pendingSeals > 0 || storage.pendingSeals > 0) {
+        throw StateError('Wait for recordings to finish encrypting.');
+      }
 
       await permissions.camera();
       await permissions.notification();
@@ -1426,6 +1534,28 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       await media.verify(recording.id, recorder.active);
 
       recordings = await native.recordings();
+    });
+  }
+
+  Future<void> mediaAction(Recording recording, String action) {
+    return operation(() async {
+      if (recorder.active) {
+        throw StateError('Stop capture and park before playback or export.');
+      }
+      final result = await native.call('mediaAction', {
+        'id': recording.id,
+        'action': action,
+      });
+      if (result['ok'] == true && action.startsWith('save')) {
+        notice = 'Recording exported successfully.';
+      }
+    });
+  }
+
+  Future<void> verifyEvidence(Recording recording) {
+    return operation(() async {
+      final result = await native.call('verifyEvidence', {'id': recording.id});
+      notice = result['message']?.toString() ?? 'Evidence check complete';
     });
   }
 
@@ -1721,10 +1851,40 @@ class Shell extends StatelessWidget {
                       ],
                     ),
                   ),
+                if (controller.notice != null)
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      controller.notice!,
+                      style: const TextStyle(color: ColorsX.green),
+                    ),
+                  ),
                 Expanded(
                   child: Row(
                     children: [
-                      NavigationRail(
+                      if (MediaQuery.sizeOf(context).height < 560)
+                        SizedBox(
+                          width: 64,
+                          child: ListView(
+                            children: [
+                              for (final page in Page.values)
+                                IconButton(
+                                  tooltip: page.name,
+                                  isSelected: page == controller.page,
+                                  icon: Icon([
+                                    Icons.dashboard_rounded,
+                                    Icons.videocam_rounded,
+                                    Icons.video_library_rounded,
+                                    Icons.storage_rounded,
+                                    Icons.tune_rounded,
+                                    Icons.monitor_heart_rounded,
+                                  ][page.index]),
+                                  onPressed: () => controller.navigate(page),
+                                ),
+                            ],
+                          ),
+                        )
+                      else NavigationRail(
                         selectedIndex: controller.page.index,
                         labelType: NavigationRailLabelType.all,
                         onDestinationSelected: (index) {
@@ -1799,17 +1959,26 @@ class DrivePage extends StatelessWidget {
     }
 
     final profile = controller.profile;
-
-    return RotatedBox(
-      quarterTurns: (profile?.rotation ?? 0) ~/ 90,
-      child: Transform(
-        alignment: Alignment.center,
-        transform: Matrix4.diagonal3Values(
-          profile?.mirrorHorizontal == true ? -1 : 1,
-          profile?.mirrorVertical == true ? -1 : 1,
-          1,
+    final recorder = controller.recorder;
+    final width = recorder.width > 0 ? recorder.width : 1280;
+    final height = recorder.height > 0 ? recorder.height : 720;
+    return FittedBox(
+      fit: BoxFit.contain,
+      child: RotatedBox(
+        quarterTurns: recorder.orientation ~/ 90,
+        child: SizedBox(
+          width: width.toDouble(),
+          height: height.toDouble(),
+          child: Transform(
+            alignment: Alignment.center,
+            transform: Matrix4.diagonal3Values(
+              profile?.mirrorHorizontal == true ? -1 : 1,
+              profile?.mirrorVertical == true ? -1 : 1,
+              1,
+            ),
+            child: Texture(textureId: texture, filterQuality: FilterQuality.low),
+          ),
         ),
-        child: Texture(textureId: texture, filterQuality: FilterQuality.low),
       ),
     );
   }
@@ -1833,7 +2002,17 @@ class DrivePage extends StatelessWidget {
             border: Border.all(color: ColorsX.border),
           ),
           clipBehavior: Clip.antiAlias,
-          child: AspectRatio(aspectRatio: 16 / 9, child: preview()),
+          child: SizedBox(
+            height: r.preview
+                ? (MediaQuery.sizeOf(context).height *
+                        (MediaQuery.sizeOf(context).shortestSide < 600
+                            ? 0.40
+                            : 0.60))
+                    .clamp(110.0, 620.0)
+                    .toDouble()
+                : 96,
+            child: preview(),
+          ),
         ),
         const SizedBox(height: 14),
         Row(
@@ -1850,7 +2029,13 @@ class DrivePage extends StatelessWidget {
                     ? controller.stop
                     : controller.start,
                 icon: Icon(r.active ? Icons.stop : Icons.fiber_manual_record),
-                label: Text(r.active ? 'STOP' : 'START RECORDING'),
+                label: Text(
+                  r.active
+                      ? 'STOP'
+                      : controller.settings.secondaryCameraId != null
+                      ? 'START BOTH CAMERAS'
+                      : 'START RECORDING',
+                ),
               ),
             ),
             const SizedBox(width: 12),
@@ -1864,9 +2049,28 @@ class DrivePage extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 14),
+        if (r.pendingSeals > 0)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Text('Encrypting and sealing ${r.pendingSeals} segment(s)…'),
+          ),
+        if (r.dual)
+          for (final stream in r.streams)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Panel(
+                child: Text(
+                  '${stream['role']} · camera ${stream['cameraId']} · '
+                  '${stream['width']} × ${stream['height']} · '
+                  '${asDouble(stream['fps'])?.toStringAsFixed(1) ?? '0'} FPS · '
+                  '${asInt(stream['frames'], 0)} frames',
+                ),
+              ),
+            ),
         LayoutBuilder(
           builder: (context, constraints) {
-            final width = (constraints.maxWidth - 36) / 4;
+            final columns = constraints.maxWidth < 560 ? 2 : 4;
+            final width = (constraints.maxWidth - 12 * (columns - 1)) / columns;
 
             return Wrap(
               spacing: 12,
@@ -1893,7 +2097,7 @@ class DrivePage extends StatelessWidget {
                 SizedBox(
                   width: width,
                   child: Metric(
-                    title: 'FPS',
+                    title: r.dual ? 'Combined FPS' : 'FPS',
                     value: r.fps.toStringAsFixed(1),
                     icon: Icons.movie_filter,
                   ),
@@ -1944,6 +2148,66 @@ class CamerasPage extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 14),
+        Panel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Simultaneous recording',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                key: ValueKey(
+                  '${controller.settings.cameraId}:'
+                  '${controller.settings.secondaryCameraId}',
+                ),
+                initialValue: controller.concurrentCandidates.any(
+                  (c) => c.id == controller.settings.secondaryCameraId,
+                ) ? controller.settings.secondaryCameraId! : '',
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Second camera'),
+                items: [
+                  const DropdownMenuItem(
+                    value: '',
+                    child: Text('Off — single camera'),
+                  ),
+                  ...controller.concurrentCandidates.map(
+                    (c) => DropdownMenuItem(value: c.id, child: Text(c.name)),
+                  ),
+                ],
+                onChanged: controller.recorder.active
+                    ? null
+                    : (value) => controller.updateSettings({
+                        'secondaryCameraId': value == '' ? null : value,
+                      }),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                controller.concurrentCandidates.isEmpty
+                    ? 'No supported concurrent pair reported by Android. '
+                      'Select another primary camera or rescan.'
+                    : 'Both cameras use independent encoders and encrypted '
+                      'segments. Dual mode uses up to 720p per camera; '
+                      'live preview is the primary camera only.',
+                style: const TextStyle(color: ColorsX.muted),
+              ),
+              if (controller.settings.secondaryCameraId != null &&
+                  !controller.concurrentCandidates.any(
+                    (c) => c.id == controller.settings.secondaryCameraId,
+                  ))
+                TextButton(
+                  onPressed: controller.recorder.active
+                      ? null
+                      : () => controller.updateSettings({
+                          'secondaryCameraId': null,
+                        }),
+                  child: const Text('Clear unavailable second camera'),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
         ...controller.cameras.map((camera) {
           final selected = controller.settings.cameraId == camera.id;
 
@@ -1991,6 +2255,10 @@ class CamerasPage extends StatelessWidget {
                       if (camera.recording)
                         const Chip(label: Text('Recording')),
                       if (camera.preview) const Chip(label: Text('Preview')),
+                      if (camera.concurrentWith.isNotEmpty)
+                        const Chip(label: Text('Concurrent camera')),
+                      if (controller.settings.secondaryCameraId == camera.id)
+                        const Chip(label: Text('Second camera')),
                     ],
                   ),
                   const SizedBox(height: 10),
@@ -2003,6 +2271,7 @@ class CamerasPage extends StatelessWidget {
                               : () {
                                   controller.updateSettings({
                                     'cameraId': camera.id,
+                                    'secondaryCameraId': null,
                                   });
                                 },
                           child: Text(selected ? 'Selected' : 'Use camera'),
@@ -2160,33 +2429,33 @@ class _CameraEditorState extends State<CameraEditor> {
                 ],
                 const SizedBox(height: 14),
                 DropdownButtonFormField<int>(
-                  initialValue: profile.rotation,
+                  initialValue: profile.autoRotation ? -1 : profile.rotation,
                   decoration: const InputDecoration(
-                    labelText: 'Preview rotation',
+                    labelText: 'Recording + preview orientation',
                   ),
-                  items: [0, 90, 180, 270]
+                  items: [-1, 0, 90, 180, 270]
                       .map(
                         (value) => DropdownMenuItem(
                           value: value,
-                          child: Text('$value°'),
+                          child: Text(value == -1 ? 'Automatic' : '$value°'),
                         ),
                       )
                       .toList(),
                   onChanged: (value) {
                     if (value != null) {
-                      patch({'rotation': value});
+                      patch({'autoRotation': value == -1, 'rotation': value == -1 ? 0 : value});
                     }
                   },
                 ),
                 SwitchListTile(
-                  title: const Text('Mirror horizontally'),
+                  title: const Text('Mirror preview horizontally'),
                   value: profile.mirrorHorizontal,
                   onChanged: (value) {
                     patch({'mirrorHorizontal': value});
                   },
                 ),
                 SwitchListTile(
-                  title: const Text('Mirror vertically'),
+                  title: const Text('Mirror preview vertically'),
                   value: profile.mirrorVertical,
                   onChanged: (value) {
                     patch({'mirrorVertical': value});
@@ -2232,105 +2501,158 @@ class LibraryPage extends StatelessWidget {
 
   const LibraryPage({super.key, required this.controller});
 
+  Future<void> confirmDelete(BuildContext context, Recording recording) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete recording?'),
+        content: const Text(
+          'The video will be removed. Its signed deletion authorization '
+          'remains in the evidence ledger.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await controller.deleteRecording(recording);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
+    final recordings = controller.recordings;
+    final ready = !controller.recorder.active &&
+        controller.recorder.pendingSeals == 0 &&
+        controller.storage.pendingSeals == 0 &&
+        !controller.busy;
+    return Column(
       children: [
-        Row(
-          children: [
-            const Expanded(
-              child: Text(
-                'Recordings',
-                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Evidence library',
+                  style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800),
+                ),
               ),
-            ),
-            IconButton(
-              onPressed: controller.loadRecordings,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        if (controller.recordings.isEmpty)
-          const Panel(
-            child: Text(
-              'No finalized recordings.',
-              style: TextStyle(color: ColorsX.muted),
-            ),
+              IconButton(
+                onPressed: controller.loadRecordings,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
-        ...controller.recordings.map(
-          (recording) => Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: Panel(
-              child: Row(
-                children: [
-                  Icon(
-                    recording.protected ? Icons.shield : Icons.movie,
-                    color: recording.protected ? ColorsX.amber : ColorsX.cyan,
-                    size: 34,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            ready
+                ? 'Tap Play or use the menu to verify, save or share.'
+                : 'Park and stop recording; wait for encryption before exporting.',
+            style: const TextStyle(color: ColorsX.muted),
+          ),
+        ),
+        if (recordings.isEmpty)
+          const Expanded(child: Center(child: Text('No finalized recordings.')))
+        else
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: recordings.length,
+              itemBuilder: (context, index) {
+                final recording = recordings[index];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Panel(
+                    child: Row(
                       children: [
-                        Text(
-                          dateLabel(recording.started),
-                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        IconButton(
+                          tooltip: 'Play recording',
+                          onPressed: ready
+                              ? () => controller.mediaAction(recording, 'play')
+                              : null,
+                          icon: const Icon(Icons.play_circle_outline, size: 34),
                         ),
-                        Text(
-                          bytesLabel(recording.bytes),
-                          style: const TextStyle(color: ColorsX.muted),
-                        ),
-                        if (recording.verified)
-                          const Text(
-                            'FFmpeg verified',
-                            style: TextStyle(color: ColorsX.green),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                dateLabel(recording.started),
+                                style: const TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                              Text(
+                                '${recording.cameraRole} · ${bytesLabel(recording.bytes)}',
+                                style: const TextStyle(color: ColorsX.muted),
+                              ),
+                              Text(
+                                recording.sealed
+                                    ? 'AES-GCM sealed · #${recording.evidenceSequence}'
+                                    : 'Legacy · no capture-time signature',
+                                style: TextStyle(
+                                  color: recording.sealed ? ColorsX.green : ColorsX.amber,
+                                ),
+                              ),
+                              if (recording.protected)
+                                const Text('Incident locked', style: TextStyle(color: ColorsX.amber)),
+                            ],
                           ),
+                        ),
+                        PopupMenuButton<String>(
+                          onSelected: (action) {
+                            switch (action) {
+                              case 'protect':
+                                controller.toggleProtection(recording);
+                                break;
+                              case 'verify':
+                                controller.verifyEvidence(recording);
+                                break;
+                              case 'decode':
+                                controller.verify(recording);
+                                break;
+                              case 'delete':
+                                confirmDelete(context, recording);
+                                break;
+                              default:
+                                controller.mediaAction(recording, action);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            PopupMenuItem(value: 'play', enabled: ready, child: const Text('Play')),
+                            PopupMenuItem(value: 'share', enabled: ready, child: const Text('Share MP4')),
+                            PopupMenuItem(value: 'save', enabled: ready, child: const Text('Save MP4 to Files / USB')),
+                            PopupMenuItem(value: 'shareEvidence', enabled: ready && recording.sealed, child: const Text('Share signed evidence ZIP')),
+                            PopupMenuItem(value: 'saveEvidence', enabled: ready && recording.sealed, child: const Text('Save signed evidence ZIP')),
+                            PopupMenuItem(value: 'verify', enabled: ready, child: const Text('Verify SHA-256 and evidence chain')),
+                            PopupMenuItem(value: 'decode', enabled: ready, child: const Text('FFmpeg decode check')),
+                            PopupMenuItem(
+                              value: 'protect',
+                              enabled: !controller.busy,
+                              child: Text(recording.protected ? 'Unlock incident' : 'Lock incident'),
+                            ),
+                            PopupMenuItem(
+                              value: 'delete',
+                              enabled: ready && !recording.protected,
+                              child: const Text('Delete', style: TextStyle(color: ColorsX.red)),
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ),
-                  PopupMenuButton<String>(
-                    onSelected: (action) {
-                      switch (action) {
-                        case 'protect':
-                          controller.toggleProtection(recording);
-                          break;
-                        case 'verify':
-                          controller.verify(recording);
-                          break;
-                        case 'delete':
-                          controller.deleteRecording(recording);
-                          break;
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'protect',
-                        child: Text(
-                          recording.protected ? 'Unprotect' : 'Protect',
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'verify',
-                        child: Text('FFmpeg verify'),
-                      ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        enabled: !recording.protected,
-                        child: const Text(
-                          'Delete',
-                          style: TextStyle(color: ColorsX.red),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+                );
+              },
             ),
           ),
-        ),
       ],
     );
   }
@@ -2376,6 +2698,12 @@ class StoragePage extends StatelessWidget {
               Text('Protected: ${bytesLabel(controller.storage.protected)}'),
               Text('Free: ${bytesLabel(controller.storage.free)}'),
               Text('Segments: ${controller.storage.count}'),
+              Text('Encrypting: ${controller.storage.pendingSeals}'),
+              if (controller.storage.missingSealed > 0)
+                Text(
+                  'Missing sealed recordings: ${controller.storage.missingSealed}',
+                  style: const TextStyle(color: ColorsX.red),
+                ),
               Text('Pressure: ${controller.storage.pressure.name}'),
             ],
           ),
@@ -2545,7 +2873,7 @@ class SettingsPage extends StatelessWidget {
                   ),
                   DropdownMenuItem(
                     value: CaptureMode.recordAndPreview,
-                    child: Text('Record + live backup-camera display'),
+                    child: Text('Record + primary camera display'),
                   ),
                   DropdownMenuItem(
                     value: CaptureMode.previewOnly,
@@ -2628,9 +2956,10 @@ class SettingsPage extends StatelessWidget {
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Icon(Icons.lock, color: ColorsX.green),
-                title: Text('AES-256-GCM metadata vault'),
+                title: Text('AES-256-GCM evidence vault'),
                 subtitle: Text(
-                  'Camera profiles and settings are authenticated and encrypted.',
+                  'New finalized clips are encrypted and SHA-256 hashed. '
+                  'A Keystore ECDSA signature authenticates each ledger link.',
                 ),
               ),
               ListTile(

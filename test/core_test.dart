@@ -55,4 +55,58 @@ void main() {
     expect(status.state, RecorderState.reconnecting);
     expect(status.active, isTrue);
   });
+
+  test('camera discovery carries concurrent peer ids', () {
+    final camera = CameraInput.fromJson({
+      'id': '0',
+      'concurrentWith': ['1', '2'],
+    });
+    expect(camera.concurrentWith, ['1', '2']);
+  });
+
+  test('second camera selection persists and can be cleared', () {
+    const settings = Settings(cameraId: '0', secondaryCameraId: '1');
+    final restored = Settings.fromJson(settings.toJson());
+    expect(restored.secondaryCameraId, '1');
+    expect(restored.patch({'secondaryCameraId': null}).secondaryCameraId, isNull);
+  });
+
+  test('legacy manual rotation is preserved while new profiles use auto', () {
+    final manual = CameraProfile.fromJson({'cameraId': '0', 'rotation': 90});
+    expect(manual.autoRotation, isFalse);
+    expect(manual.rotation, 90);
+    expect(const CameraProfile(cameraId: '0').autoRotation, isTrue);
+    final auto = manual.patch({'autoRotation': true});
+    expect(auto.autoRotation, isTrue);
+  });
+
+  test('dual capture status exposes independent streams and seal queue', () {
+    final status = RecorderStatus.fromJson({
+      'state': 'recording',
+      'dual': true,
+      'width': 1280,
+      'height': 720,
+      'orientation': 90,
+      'pendingSeals': 2,
+      'streams': [
+        {'role': 'front', 'frames': 15},
+        {'role': 'rear', 'frames': 12},
+      ],
+    });
+    expect(status.dual, isTrue);
+    expect(status.orientation, 90);
+    expect(status.pendingSeals, 2);
+    expect(status.streams.length, 2);
+  });
+
+  test('legacy recording cannot be mislabeled as cryptographically sealed', () {
+    final base = {
+      'id': 'a',
+      'started': '2026-12-25T00:00:00Z',
+      'ended': '2026-12-25T00:01:00Z',
+      'verified': true,
+    };
+    expect(Recording.fromJson(base).sealed, isFalse);
+    expect(Recording.fromJson({...base, 'evidenceSequence': 1}).sealed, isTrue);
+  });
 }

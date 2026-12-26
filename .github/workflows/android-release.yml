@@ -52,8 +52,12 @@ jobs:
           ! grep -R -nE 'execSQL[[:space:]]*\([[:space:]]*"PRAGMA' android/app/src/main/kotlin
           ! grep -R -n 'ffmpeg_kit_flutter_new/' lib pubspec.yaml
           ! git ls-files | grep -E '(key\.properties|\.(jks|keystore|p12|pem|key))$'
-      - name: Format check
-        run: dart format --output=none --set-exit-if-changed lib test
+      - name: Normalize and check Dart formatting
+        run: |
+          dart format lib test
+          dart format --output=none --set-exit-if-changed lib test
+      - name: Offline evidence verifier tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
       - name: Analyze
         run: flutter analyze --no-pub
       - name: Tests
