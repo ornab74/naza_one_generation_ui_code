@@ -124,80 +124,86 @@ internal object MileageReports {
         val business = rows.filter { it.optString("category") == "Business" }.sumOf { miles(it) }
         val review = rows.filter { it.optString("category") == "Review" }.sumOf { miles(it) }
         var running = 0.0
-        PdfDocument().use { doc ->
+        val doc = PdfDocument()
+        try {
             for ((pageIndex, group) in pages.withIndex()) {
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(612, 792, pageIndex + 1).create())
-                val c: Canvas = page.canvas
-                fun box(left: Int, top: Int, right: Int, bottom: Int, color: Int) {
-                    paint.color = color
-                    c.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
+                try {
+                    val c: Canvas = page.canvas
+                    fun box(left: Int, top: Int, right: Int, bottom: Int, color: Int) {
+                        paint.color = color
+                        c.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
+                    }
+                    fun line(value: String, x: Int, y: Int, width: Int, size: Float = 10f,
+                        color: Int = navy, bold: Boolean = false, right: Boolean = false) {
+                        paint.color = color
+                        paint.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        paint.textSize = size
+                        paint.textAlign = if (right) Paint.Align.RIGHT else Paint.Align.LEFT
+                        val text = value.replace('\n', ' ').trim()
+                        val count = paint.breakText(text, true, width.toFloat(), null)
+                        val shown = if (count < text.length) text.take((count - 2).coerceAtLeast(0)) + "…" else text
+                        c.drawText(shown, x.toFloat(), y.toFloat(), paint)
+                    }
+                    box(0, 0, 612, 91, navy)
+                    box(0, 89, 612, 93, Color.rgb(46, 205, 182))
+                    line("NAZA CAM    /    DRIVER RECORDS", 30, 24, 410, 9f, Color.rgb(115, 232, 218), true)
+                    line("Mileage log", 30, 54, 380, 24f, Color.WHITE, true)
+                    line(driver.ifBlank { "Driver __________________________" }, 30, 75, 420, 10f, Color.WHITE)
+                    line(year, 580, 54, 125, 27f, Color.WHITE, true, true)
+                    val labels = listOf("LOGGED MILES", "MARKED BUSINESS", "TO REVIEW")
+                    for ((index, value) in listOf(total, business, review).withIndex()) {
+                        val x = 30 + index * 187
+                        box(x, 110, x + 178, 165, pale)
+                        line(labels[index], x + 11, 127, 157, 9f, slate, true)
+                        line(number(value), x + 11, 152, 157, 19f, listOf(navy, teal, amber)[index], true)
+                    }
+                    line("$period    /    LOCAL TIME", 30, 187, 235, 9f, slate, true)
+                    line("GPS distances    •    Odometer readings entered by driver", 582, 187, 323, 9f, slate, false, true)
+                    box(30, 198, 582, 220, navy)
+                    line("DATE / TIME", 38, 213, 86, 8.5f, Color.WHITE, true)
+                    line("SERVICE / CAR", 131, 213, 112, 8.5f, Color.WHITE, true)
+                    line("DESTINATION / PURPOSE", 245, 213, 230, 8.5f, Color.WHITE, true)
+                    line("MILES", 574, 213, 72, 8.5f, Color.WHITE, true, true)
+                    for ((index, row) in group.withIndex()) {
+                        val y = 220 + index * 68
+                        val start = OffsetDateTime.parse(row.getString("start"))
+                        val end = OffsetDateTime.parse(row.getString("end"))
+                        if (index % 2 == 1) box(30, y, 582, y + 68, pale)
+                        val day = LocalDate.parse(row.getString("day"))
+                        running += miles(row)
+                        line(day.format(date), 38, y + 17, 90, 11f, navy, true)
+                        val first = if (day == start.toLocalDate()) start.format(time) else "00:00"
+                        val last = if (day == end.toLocalDate()) end.format(time) else "24:00"
+                        line("$first – $last", 38, y + 34, 90, 9f, slate)
+                        line(row.optString("source"), 38, y + 50, 90, 8f, slate)
+                        line(row.optString("platform"), 131, y + 17, 110, 10f, navy, true)
+                        line(row.optString("vehicle").ifBlank { "Vehicle —" }, 131, y + 34, 110, 9f, slate)
+                        val a = row.optString("odoStart")
+                        val b = row.optString("odoEnd")
+                        line(if (a.isEmpty()) "Odo —" else "$a → $b", 131, y + 50, 110, 8.5f, slate)
+                        line(row.optString("destination").ifBlank { "Add destination" }, 245, y + 17, 242, 10f, navy, true)
+                        line(row.optString("purpose").ifBlank { "Add purpose" }, 245, y + 34, 242, 9f, slate)
+                        line(flags(row), 245, y + 50, 242, 8f, amber)
+                        line(number(miles(row)), 574, y + 17, 80, 12f, teal, true, true)
+                        val category = row.getString("category")
+                        line(category, 574, y + 35, 80, 9f, if (category == "Review") amber else slate, true, true)
+                        line("YTD " + number(running), 574, y + 50, 80, 8f, slate, false, true)
+                    }
+                    box(30, 706, 582, 707, Color.LTGRAY)
+                    line("Review gaps and trip classifications. Keep separate year-opening and year-closing odometer readings.",
+                        30, 726, 552, 9f, slate)
+                    line("Miles are split by local date. See CSV for full text. This report does not calculate a deduction.",
+                        30, 740, 552, 9f, slate)
+                    line("NAZA CAM     /     $period", 30, 767, 350, 9f, teal, true)
+                    line("${pageIndex + 1}   /   ${pages.size}", 582, 767, 95, 9f, slate, true, true)
+                } finally {
+                    doc.finishPage(page)
                 }
-                fun line(value: String, x: Int, y: Int, width: Int, size: Float = 10f,
-                    color: Int = navy, bold: Boolean = false, right: Boolean = false) {
-                    paint.color = color
-                    paint.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    paint.textSize = size
-                    paint.textAlign = if (right) Paint.Align.RIGHT else Paint.Align.LEFT
-                    val text = value.replace('\n', ' ').trim()
-                    val count = paint.breakText(text, true, width.toFloat(), null)
-                    val shown = if (count < text.length) text.take((count - 2).coerceAtLeast(0)) + "…" else text
-                    c.drawText(shown, x.toFloat(), y.toFloat(), paint)
-                }
-                box(0, 0, 612, 91, navy)
-                box(0, 89, 612, 93, Color.rgb(46, 205, 182))
-                line("NAZA CAM    /    DRIVER RECORDS", 30, 24, 410, 9f, Color.rgb(115, 232, 218), true)
-                line("Mileage log", 30, 54, 380, 24f, Color.WHITE, true)
-                line(driver.ifBlank { "Driver __________________________" }, 30, 75, 420, 10f, Color.WHITE)
-                line(year, 580, 54, 125, 27f, Color.WHITE, true, true)
-                val labels = listOf("LOGGED MILES", "MARKED BUSINESS", "TO REVIEW")
-                for ((index, value) in listOf(total, business, review).withIndex()) {
-                    val x = 30 + index * 187
-                    box(x, 110, x + 178, 165, pale)
-                    line(labels[index], x + 11, 127, 157, 9f, slate, true)
-                    line(number(value), x + 11, 152, 157, 19f, listOf(navy, teal, amber)[index], true)
-                }
-                line("$period    /    LOCAL TIME", 30, 187, 235, 9f, slate, true)
-                line("GPS distances    •    Odometer readings entered by driver", 582, 187, 323, 9f, slate, false, true)
-                box(30, 198, 582, 220, navy)
-                line("DATE / TIME", 38, 213, 86, 8.5f, Color.WHITE, true)
-                line("SERVICE / CAR", 131, 213, 112, 8.5f, Color.WHITE, true)
-                line("DESTINATION / PURPOSE", 245, 213, 230, 8.5f, Color.WHITE, true)
-                line("MILES", 574, 213, 72, 8.5f, Color.WHITE, true, true)
-                for ((index, row) in group.withIndex()) {
-                    val y = 220 + index * 68
-                    val start = OffsetDateTime.parse(row.getString("start"))
-                    val end = OffsetDateTime.parse(row.getString("end"))
-                    if (index % 2 == 1) box(30, y, 582, y + 68, pale)
-                    val day = LocalDate.parse(row.getString("day"))
-                    running += miles(row)
-                    line(day.format(date), 38, y + 17, 90, 11f, navy, true)
-                    val first = if (day == start.toLocalDate()) start.format(time) else "00:00"
-                    val last = if (day == end.toLocalDate()) end.format(time) else "24:00"
-                    line("$first – $last", 38, y + 34, 90, 9f, slate)
-                    line(row.optString("source"), 38, y + 50, 90, 8f, slate)
-                    line(row.optString("platform"), 131, y + 17, 110, 10f, navy, true)
-                    line(row.optString("vehicle").ifBlank { "Vehicle —" }, 131, y + 34, 110, 9f, slate)
-                    val a = row.optString("odoStart")
-                    val b = row.optString("odoEnd")
-                    line(if (a.isEmpty()) "Odo —" else "$a → $b", 131, y + 50, 110, 8.5f, slate)
-                    line(row.optString("destination").ifBlank { "Add destination" }, 245, y + 17, 242, 10f, navy, true)
-                    line(row.optString("purpose").ifBlank { "Add purpose" }, 245, y + 34, 242, 9f, slate)
-                    line(flags(row), 245, y + 50, 242, 8f, amber)
-                    line(number(miles(row)), 574, y + 17, 80, 12f, teal, true, true)
-                    val category = row.getString("category")
-                    line(category, 574, y + 35, 80, 9f, if (category == "Review") amber else slate, true, true)
-                    line("YTD " + number(running), 574, y + 50, 80, 8f, slate, false, true)
-                }
-                box(30, 706, 582, 707, Color.LTGRAY)
-                line("Review gaps and trip classifications. Keep separate year-opening and year-closing odometer readings.",
-                    30, 726, 552, 9f, slate)
-                line("Miles are split by local date. See CSV for full text. This report does not calculate a deduction.",
-                    30, 740, 552, 9f, slate)
-                line("NAZA CAM     /     $period", 30, 767, 350, 9f, teal, true)
-                line("${pageIndex + 1}   /   ${pages.size}", 582, 767, 95, 9f, slate, true, true)
-                doc.finishPage(page)
             }
             doc.writeTo(out)
+        } finally {
+            doc.close()
         }
     }
 }
