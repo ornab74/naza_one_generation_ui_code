@@ -49,3 +49,19 @@ requires the head-unit manufacturer's Android API/SDK or another supported
 local hardware interface.
 
 Network cameras are intentionally unsupported.
+
+## Runtime hardening
+
+- Android Camera2 capability-checked local inputs only
+- hardware MediaCodec H.265/H.264 with H.264 fallback
+- keyframe-aligned segmented MediaMuxer recording
+- EOS drain before final segment close
+- Android Keystore AES-GCM encrypted recording index
+- bounded loop-storage accounting with protected incidents
+- foreground camera service with a notification Stop action
+- no release INTERNET, microphone, or location permission
+- repository privacy policy matching the release permission model
+- FFmpegKit Minimal used only for offline verification
+
+Audio and persistent GPS recording remain disabled until their native muxing and
+encrypted sidecar implementations are complete.

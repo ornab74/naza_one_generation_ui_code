@@ -4,9 +4,9 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:cryptography/cryptography.dart';
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
-import 'package:ffmpeg_kit_flutter_new/return_code.dart';
+import 'package:ffmpeg_kit_flutter_new_min/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_min/ffprobe_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_min/return_code.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -21,7 +21,7 @@ import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 abstract final class App {
   static const name = 'Naza Cam';
-  static const version = '1.0.0';
+  static const version = '1.0.3';
 
   static const nativeChannel = 'naza.cam/native';
   static const eventChannel = 'naza.cam/events';
@@ -170,7 +170,15 @@ enum Quality { endurance, economy, balanced, detail, maximum, custom }
 
 enum InputType { camera2, externalCamera, usbUvc, vendor, unknown }
 
-enum RecorderState { idle, starting, recording, previewing, stopping, failed }
+enum RecorderState {
+  idle,
+  starting,
+  recording,
+  previewing,
+  reconnecting,
+  stopping,
+  failed,
+}
 
 enum ThermalState { unknown, normal, warm, hot, critical }
 
@@ -184,14 +192,21 @@ class VideoFormat {
   final int width;
   final int height;
   final int fps;
+  final bool previewSupported;
 
-  const VideoFormat(this.width, this.height, this.fps);
+  const VideoFormat(
+    this.width,
+    this.height,
+    this.fps, {
+    this.previewSupported = true,
+  });
 
   factory VideoFormat.fromJson(Map<String, dynamic> json) {
     return VideoFormat(
       asInt(json['width'], 1280, 160, 7680),
       asInt(json['height'], 720, 120, 4320),
       asInt(json['fps'], 25, 1, 120),
+      previewSupported: json['previewSupported'] != false,
     );
   }
 
@@ -203,6 +218,7 @@ class VideoFormat {
     'width': width,
     'height': height,
     'fps': fps,
+    'previewSupported': previewSupported,
   };
 }
 
@@ -245,6 +261,40 @@ const qualityProfiles = {
     avcBitrate: 12000000,
   ),
 };
+
+VideoFormat chooseCameraFormat(
+  List<VideoFormat> formats,
+  VideoFormat target,
+  CaptureMode mode,
+) {
+  final candidates = formats
+      .where((format) {
+        return mode == CaptureMode.recordOnly || format.previewSupported;
+      })
+      .toList(growable: false);
+
+  if (candidates.isEmpty) {
+    throw StateError(
+      mode == CaptureMode.recordOnly
+          ? 'The selected camera has no recordable formats.'
+          : 'The selected camera has no format that supports live preview.',
+    );
+  }
+
+  double score(VideoFormat format) {
+    final targetPixels = math.max(1, target.width * target.height);
+    final pixels = format.width * format.height;
+    final pixelDelta = (pixels - targetPixels).abs() / targetPixels;
+    final targetAspect = target.width / math.max(1, target.height);
+    final aspect = format.width / math.max(1, format.height);
+    final aspectDelta = (aspect - targetAspect).abs();
+    final fpsDelta = (format.fps - target.fps).abs() / math.max(1, target.fps);
+    return pixelDelta * 8 + aspectDelta * 5 + fpsDelta * 3;
+  }
+
+  final ordered = [...candidates]..sort((a, b) => score(a).compareTo(score(b)));
+  return ordered.first;
+}
 
 // =============================================================================
 // CAMERA
@@ -459,7 +509,9 @@ class Settings {
 // =============================================================================
 
 class EncryptedVault {
-  final FlutterSecureStorage secure = const FlutterSecureStorage();
+  final FlutterSecureStorage secure = const FlutterSecureStorage(
+    aOptions: AndroidOptions(resetOnError: false, migrateWithBackup: true),
+  );
 
   final AesGcm cipher = AesGcm.with256bits();
 
@@ -506,10 +558,10 @@ class EncryptedVault {
 
     final database = sqlite.sqlite3.open(databasePath);
 
-    database.execute('PRAGMA journal_mode=WAL');
-    database.execute('PRAGMA synchronous=FULL');
-    database.execute('PRAGMA secure_delete=ON');
-    database.execute('PRAGMA busy_timeout=5000');
+    database.select('PRAGMA journal_mode=WAL');
+    database.select('PRAGMA synchronous=FULL');
+    database.select('PRAGMA secure_delete=ON');
+    database.select('PRAGMA busy_timeout=5000');
 
     database.execute('''
       CREATE TABLE IF NOT EXISTS records(
@@ -838,7 +890,7 @@ class NativeBridge {
     return result.whereType<Map>().map(asMap).toList();
   }
 
-  Future<void> initialize() async {
+  Future<Map<String, dynamic>> initialize() async {
     final result = await call('initialize', {
       'protocol': App.protocol,
       'networkInputs': false,
@@ -847,6 +899,8 @@ class NativeBridge {
     if (result['protocol'] != App.protocol) {
       throw StateError('Native protocol mismatch');
     }
+
+    return result;
   }
 
   Future<List<CameraInput>> cameras() async {
@@ -956,6 +1010,10 @@ class MediaTools {
         '-loglevel',
         'error',
         '-xerror',
+        '-threads',
+        '1',
+        '-protocol_whitelist',
+        'file,pipe',
         '-i',
         path,
         '-map',
@@ -1049,6 +1107,8 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
 
   bool initialized = false;
   bool busy = false;
+  bool audioSupported = false;
+  bool gpsSupported = false;
 
   String? error;
 
@@ -1112,7 +1172,18 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
         settings = Settings.fromJson(stored);
       }
 
-      await native.initialize();
+      final capabilities = await native.initialize();
+      audioSupported = capabilities['audioSupported'] == true;
+      gpsSupported = capabilities['gpsSupported'] == true;
+
+      if ((!audioSupported && settings.audio) ||
+          (!gpsSupported && settings.gps)) {
+        settings = settings.patch({
+          if (!audioSupported) 'audio': false,
+          if (!gpsSupported) 'gps': false,
+        });
+        await saveSettings();
+      }
 
       cameras = await native.cameras();
 
@@ -1138,7 +1209,13 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       telemetry = await native.telemetry();
       storage = await native.storage();
 
-      events = native.eventStream.listen(handleEvent, onError: (_) {});
+      events = native.eventStream.listen(
+        handleEvent,
+        onError: (Object eventError) {
+          error = 'Native event stream failed: ${eventError.runtimeType}';
+          refresh();
+        },
+      );
 
       initialized = true;
 
@@ -1212,10 +1289,12 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     VideoFormat? format;
+    final requiresPreview = settings.mode != CaptureMode.recordOnly;
 
     if (selectedProfile.formatId != null) {
       for (final candidate in selected.formats) {
-        if (candidate.id == selectedProfile.formatId) {
+        if (candidate.id == selectedProfile.formatId &&
+            (!requiresPreview || candidate.previewSupported)) {
           format = candidate;
           break;
         }
@@ -1223,16 +1302,8 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final preset = qualityProfiles[selectedProfile.quality];
-
-    format ??= preset?.format;
-
-    if (format == null && selected.formats.isNotEmpty) {
-      format = selected.formats.first;
-    }
-
-    if (format == null) {
-      throw StateError('Camera exposes no recording formats.');
-    }
+    final target = preset?.format ?? const VideoFormat(1280, 720, 25);
+    format ??= chooseCameraFormat(selected.formats, target, settings.mode);
 
     final bitrate = selectedProfile.quality == Quality.custom
         ? selectedProfile.customBitrateKbps * 1000
@@ -1271,10 +1342,16 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       await permissions.notification();
 
       if (settings.audio) {
+        if (!audioSupported) {
+          throw StateError('Audio capture is unavailable in this build.');
+        }
         await permissions.microphone();
       }
 
       if (settings.gps) {
+        if (!gpsSupported) {
+          throw StateError('GPS recording is unavailable in this build.');
+        }
         await permissions.location();
       }
 
@@ -1295,11 +1372,24 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
-  Future<void> updateTelemetry() {
-    return operation(() async {
+  Future<void> updateTelemetry({bool userInitiated = false}) {
+    Future<void> readStatus() async {
       telemetry = await native.telemetry();
       storage = await native.storage();
       recorder = await native.status();
+    }
+
+    if (userInitiated) {
+      return operation(readStatus);
+    }
+
+    return serial.run(() async {
+      try {
+        await readStatus();
+        refresh();
+      } catch (statusError) {
+        debugPrint('Background status refresh failed: $statusError');
+      }
     });
   }
 
@@ -1351,7 +1441,12 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     try {
       switch (event['type']) {
         case 'recorder':
-          recorder = RecorderStatus.fromJson(asMap(event['data']));
+          final nextRecorder = RecorderStatus.fromJson(asMap(event['data']));
+          recorder = nextRecorder;
+          if (nextRecorder.state == RecorderState.failed &&
+              nextRecorder.error != null) {
+            error = nextRecorder.error;
+          }
           break;
 
         case 'storage':
@@ -1370,7 +1465,10 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       }
 
       refresh();
-    } catch (_) {}
+    } catch (eventError) {
+      error = 'Malformed native event: ${eventError.runtimeType}';
+      refresh();
+    }
   }
 
   void navigate(Page value) {
@@ -1965,9 +2063,15 @@ class _CameraEditorState extends State<CameraEditor> {
   void initState() {
     super.initState();
 
-    profile =
+    final loaded =
         widget.controller.profiles[widget.camera.id] ??
         CameraProfile(cameraId: widget.camera.id);
+    final savedFormatStillExists =
+        loaded.formatId == null ||
+        widget.camera.formats.any((format) => format.id == loaded.formatId);
+    profile = savedFormatStillExists
+        ? loaded
+        : loaded.patch({'formatId': null});
   }
 
   void patch(Map<String, dynamic> values) {
@@ -2458,8 +2562,14 @@ class SettingsPage extends StatelessWidget {
               ),
               SwitchListTile(
                 title: const Text('GPS telemetry'),
-                value: s.gps,
-                onChanged: controller.recorder.active
+                subtitle: Text(
+                  controller.gpsSupported
+                      ? 'Store local GPS telemetry with recordings.'
+                      : 'Unavailable until the native GPS recorder is implemented.',
+                ),
+                value: controller.gpsSupported && s.gps,
+                onChanged:
+                    controller.recorder.active || !controller.gpsSupported
                     ? null
                     : (value) {
                         controller.updateSettings({'gps': value});
@@ -2467,8 +2577,14 @@ class SettingsPage extends StatelessWidget {
               ),
               SwitchListTile(
                 title: const Text('Record audio'),
-                value: s.audio,
-                onChanged: controller.recorder.active
+                subtitle: Text(
+                  controller.audioSupported
+                      ? 'Record a local microphone track.'
+                      : 'Unavailable until the native audio muxer is implemented.',
+                ),
+                value: controller.audioSupported && s.audio,
+                onChanged:
+                    controller.recorder.active || !controller.audioSupported
                     ? null
                     : (value) {
                         controller.updateSettings({'audio': value});
