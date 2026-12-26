@@ -109,7 +109,12 @@ private fun Map<*, *>.mapValue(key: String): Map<*, *> =
 private fun validRecordId(value: String): Boolean =
     value.length in 1..64 && value.all { it.isLetterOrDigit() || it == '_' || it == '-' }
 
-private class HardenedKeyVault(private val context: Context) {
+internal class HardenedKeyVault(
+    private val context: Context,
+    private val alias: String = HardenedContract.keyAlias,
+    private val databaseName: String = HardenedContract.databaseName,
+    private val scope: String = "recording",
+) {
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     fun initialize() {
@@ -118,11 +123,11 @@ private class HardenedKeyVault(private val context: Context) {
 
     @Synchronized
     private fun key(): SecretKey {
-        val existing = keyStore.getKey(HardenedContract.keyAlias, null)
+        val existing = keyStore.getKey(alias, null)
         if (existing is SecretKey) return existing
 
         check(!databaseContainsEncryptedRows()) {
-            "Encrypted recording index exists but its Android Keystore key is unavailable"
+            "Encrypted $scope data exists but its Android Keystore key is unavailable"
         }
 
         val generator = KeyGenerator.getInstance(
@@ -131,7 +136,7 @@ private class HardenedKeyVault(private val context: Context) {
         )
         generator.init(
             KeyGenParameterSpec.Builder(
-                HardenedContract.keyAlias,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setKeySize(256)
@@ -145,7 +150,7 @@ private class HardenedKeyVault(private val context: Context) {
     }
 
     private fun databaseContainsEncryptedRows(): Boolean {
-        val file = context.getDatabasePath(HardenedContract.databaseName)
+        val file = context.getDatabasePath(databaseName)
         if (!file.isFile || file.length() == 0L) return false
 
         var database: SQLiteDatabase? = null
@@ -178,7 +183,7 @@ private class HardenedKeyVault(private val context: Context) {
             ).use { it.moveToFirst() }
         } catch (exception: SQLiteException) {
             throw IllegalStateException(
-                "Unable to inspect the existing encrypted recording index",
+                "Unable to inspect the existing encrypted $scope index",
                 exception,
             )
         } finally {
@@ -189,7 +194,7 @@ private class HardenedKeyVault(private val context: Context) {
     data class Encrypted(val nonce: ByteArray, val ciphertext: ByteArray)
 
     private fun associatedData(id: String): ByteArray =
-        "naza-cam|recording|$id".toByteArray(StandardCharsets.UTF_8)
+        "naza-cam|$scope|$id".toByteArray(StandardCharsets.UTF_8)
 
     fun encrypt(id: String, plaintext: ByteArray): Encrypted {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1322,6 +1327,7 @@ private class HardenedEngine(private val context: Context) {
     private var captureOrientation = CameraOrientation(0, false, -1)
     private var displayRotation = 0
     private var captureSessionId = ""
+    private var mileageOptions: Map<*, *>? = null
     private var dual: DualCapture? = null
 
     private fun <T> onUiThreadBlocking(operation: () -> T): T {
@@ -1414,7 +1420,7 @@ private class HardenedEngine(private val context: Context) {
             "protocol" to HardenedContract.protocol,
             "networkInputs" to false,
             "audioSupported" to false,
-            "gpsSupported" to false,
+            "gpsSupported" to true,
         )
     }
 
@@ -1636,6 +1642,13 @@ private class HardenedEngine(private val context: Context) {
         }
     }
 
+    private fun startPairedMileage() {
+        val options = mileageOptions ?: return
+        mileageOptions = null
+        Mileage.begin(context, options.stringValue("platform", "Other"),
+            options.stringValue("vehicle"), captureSessionId)
+    }
+
     fun start(args: Map<*, *>) {
         check(!running.get()) { "Recorder already active" }
         check(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -1643,9 +1656,6 @@ private class HardenedEngine(private val context: Context) {
         }
         check(!args.boolValue("audio")) {
             "Audio recording is not implemented in this build; disable Record audio"
-        }
-        check(!args.boolValue("gps")) {
-            "GPS recording is not implemented in this build; disable GPS telemetry"
         }
 
         val cameraId = args.stringValue("cameraId")
@@ -1663,6 +1673,7 @@ private class HardenedEngine(private val context: Context) {
         val segmentSeconds = args.intValue("segmentSeconds", 60, 30, 300)
         val preview = mode != "recordOnly"
         val record = mode != "previewOnly"
+        mileageOptions = args.takeIf { record && args.boolValue("gps") }
 
         configureStorage(args)
         check(storage.pending() == 0) { "Wait for previous footage to finish sealing" }
@@ -1828,6 +1839,7 @@ private class HardenedEngine(private val context: Context) {
                     onReady = {
                         if (running.get() && generation == currentGeneration) {
                             state = "recording"
+                            startPairedMileage()
                             emit("recorder", status())
                         }
                     },
@@ -2032,7 +2044,10 @@ private class HardenedEngine(private val context: Context) {
                     try {
                         session.setRepeatingRequest(request.build(), null, handler)
                         state = if (record) "recording" else "previewing"
-                        if (record) handler.post(drainRunnable)
+                        if (record) {
+                            startPairedMileage()
+                            handler.post(drainRunnable)
+                        }
                         emit("recorder", status())
                     } catch (exception: Exception) {
                         fail("Unable to start camera capture: ${exception.message}")
@@ -2166,6 +2181,8 @@ private class HardenedEngine(private val context: Context) {
 
     private fun stopInternal(failed: Boolean, failureMessage: String?) {
         val wasRunning = running.getAndSet(false)
+        if (wasRunning) Mileage.endCamera(captureSessionId)
+        mileageOptions = null
         if (!wasRunning && !failed && state in setOf("failed", "idle")) {
             return
         }
@@ -2914,6 +2931,37 @@ class MainActivity : FlutterActivity() {
                 engine.initialize()
             })
 
+            "mileageStatus" -> result.success(Mileage.status())
+            "mileageStart" -> {
+                Mileage.begin(this, args.stringValue("platform", "Other"), args.stringValue("vehicle"))
+                result.success(Mileage.status())
+            }
+            "mileageAction", "trips" -> {
+                Mileage.worker.post {
+                    try {
+                        val id = args.stringValue("id")
+                        val response: Any = if (call.method == "trips") {
+                            Mileage.store(this).trips()
+                                .filter { it.getString("id") != Mileage.snapshot["id"] }
+                                .map { it.fields() }
+                        } else {
+                            when (val action = args.stringValue("action")) {
+                                "pause", "resume", "stop" -> Mileage.live?.command(action)
+                                "edit", "delete" -> {
+                                    check(id.isNotBlank() && id != Mileage.snapshot["id"]) { "Finish the trip first" }
+                                    if (action == "edit") Mileage.store(this).edit(id, args)
+                                    else Mileage.store(this).delete(id)
+                                }
+                                else -> error("Unknown mileage action")
+                            }
+                            Mileage.status()
+                        }
+                        main.post { result.success(response) }
+                    } catch (e: Exception) {
+                        main.post { result.error("MILEAGE", e.message, null) }
+                    }
+                }
+            }
             "cameras" -> async("camera discovery", result, engine::cameras)
             "status" -> async("recorder status", result, engine::status)
             "telemetry" -> async("device telemetry", result, engine::telemetry)
@@ -2997,7 +3045,8 @@ class MainActivity : FlutterActivity() {
 
     private fun handleMediaAction(args: Map<*, *>, result: MethodChannel.Result) {
         val action = args.stringValue("action")
-        if (action !in setOf("play", "share", "save", "shareEvidence", "saveEvidence")) {
+        val report = action == "saveReport" || action == "shareReport"
+        if (!report && action !in setOf("play", "share", "save", "shareEvidence", "saveEvidence")) {
             result.error("NAZA_CAM_ERROR", "Unknown media action", null)
             return
         }
@@ -3006,10 +3055,16 @@ class MainActivity : FlutterActivity() {
             return
         }
         val bundle = action.endsWith("Evidence")
-        val type = if (bundle) "application/zip" else "video/mp4"
-        engine.handler.post {
+        val type = when {
+            report && args["format"] == "pdf" -> "application/pdf"
+            report -> "text/csv"
+            bundle -> "application/zip"
+            else -> "video/mp4"
+        }
+        val prepare = Runnable {
             try {
-                val file = engine.prepareMedia(args.stringValue("id"), bundle)
+                val file = if (report) MileageReports.prepare(this, args)
+                    else engine.prepareMedia(args.stringValue("id"), bundle)
                 main.post {
                     try {
                         when (action) {
@@ -3018,7 +3073,7 @@ class MainActivity : FlutterActivity() {
                                     .putExtra("path", file.absolutePath))
                                 result.success(mapOf("ok" to true))
                             }
-                            "share", "shareEvidence" -> {
+                            "share", "shareEvidence", "shareReport" -> {
                                 val uri = FileProvider.getUriForFile(
                                     this, packageName + ".media", file,
                                 )
@@ -3028,7 +3083,7 @@ class MainActivity : FlutterActivity() {
                                     clipData = android.content.ClipData.newRawUri(file.name, uri)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                startActivity(Intent.createChooser(send, "Share Naza Cam recording"))
+                                startActivity(Intent.createChooser(send, if (report) "Share Naza Cam report" else "Share Naza Cam recording"))
                                 result.success(mapOf("ok" to true))
                             }
                             else -> {
@@ -3051,6 +3106,7 @@ class MainActivity : FlutterActivity() {
                 main.post { result.error("NAZA_CAM_ERROR", "Prepare media: " + exception.message, null) }
             }
         }
+        if (report) MileageReports.io.execute(prepare) else engine.handler.post(prepare)
     }
 
     @Deprecated("Activity results used by the Android document picker")
@@ -3065,7 +3121,7 @@ class MainActivity : FlutterActivity() {
             pending.second.success(mapOf("ok" to false))
             return
         }
-        engine.handler.post {
+        MileageReports.io.execute {
             try {
                 val output = contentResolver.openOutputStream(uri, "w")
                     ?: error("Destination provider refused the export")

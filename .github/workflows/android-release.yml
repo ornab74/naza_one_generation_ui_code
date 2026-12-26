@@ -1,5 +1,4 @@
 name: Naza Cam Android
-# Release trigger: lint-clean Camera2 permission guard, version 1.0.3+4.
 
 on:
   pull_request:
@@ -48,7 +47,10 @@ jobs:
           grep -q 'com.qroadscan.nazacam' android/app/build.gradle.kts
           ! grep -q 'android.permission.INTERNET' android/app/src/main/AndroidManifest.xml
           ! grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
-          ! grep -q 'android.permission.ACCESS_FINE_LOCATION' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.ACCESS_FINE_LOCATION' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.ACCESS_COARSE_LOCATION' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.FOREGROUND_SERVICE_LOCATION' android/app/src/main/AndroidManifest.xml
+          if grep -q 'android.permission.ACCESS_BACKGROUND_LOCATION' android/app/src/main/AndroidManifest.xml; then exit 1; fi
           ! grep -R -nE 'execSQL[[:space:]]*\([[:space:]]*"PRAGMA' android/app/src/main/kotlin
           ! grep -R -n 'ffmpeg_kit_flutter_new/' lib pubspec.yaml
           ! git ls-files | grep -E '(key\.properties|\.(jks|keystore|p12|pem|key))$'
@@ -58,6 +60,12 @@ jobs:
           dart format --output=none --set-exit-if-changed lib test
       - name: Offline evidence verifier tests
         run: python3 -m unittest discover -s tools -p 'test_*.py'
+      - name: Camera orientation and trip distance tests
+        run: |
+          mkdir -p build/driver-tests
+          javac -d build/driver-tests android/app/src/main/java/com/qroadscan/nazacam/{CameraOrientation,TripMeter}.java tools/{CameraOrientation,TripMeter}Test.java
+          java -cp build/driver-tests com.qroadscan.nazacam.CameraOrientationTest
+          java -cp build/driver-tests com.qroadscan.nazacam.TripMeterTest
       - name: Analyze
         run: flutter analyze --no-pub
       - name: Tests
@@ -126,10 +134,10 @@ jobs:
             -path '*release*' | grep -E 'merged_manifest|merged_manifests' | head -n 1)
           test -n "$MANIFEST"
           grep -q 'com.qroadscan.nazacam' "$MANIFEST"
-          ! grep -q 'android.permission.INTERNET' "$MANIFEST"
-          ! grep -q 'android.permission.RECORD_AUDIO' "$MANIFEST"
-          ! grep -q 'android.permission.ACCESS_FINE_LOCATION' "$MANIFEST"
-          ! grep -q 'android.permission.ACCESS_COARSE_LOCATION' "$MANIFEST"
+          if grep -Eq 'android\.permission\.(INTERNET|RECORD_AUDIO|ACCESS_BACKGROUND_LOCATION)' "$MANIFEST"; then exit 1; fi
+          grep -q 'android.permission.ACCESS_FINE_LOCATION' "$MANIFEST"
+          grep -q 'android.permission.ACCESS_COARSE_LOCATION' "$MANIFEST"
+          grep -q 'android.permission.FOREGROUND_SERVICE_LOCATION' "$MANIFEST"
       - name: Verify and checksum AAB
         shell: bash
         run: |

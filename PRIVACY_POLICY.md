@@ -1,6 +1,6 @@
 # Privacy Policy for Naza Cam
 
-Effective date: December 25, 2026
+Effective December 26, 2026
 
 Naza Cam is a local-first Android dashcam and local camera monitor identified by
 `com.qroadscan.nazacam`. It has no account requirement, ads, analytics, cloud
@@ -24,18 +24,37 @@ retroactive proof of their capture time.
 
 During capture and until sealing succeeds, temporary MP4 data exists in private
 storage. Interrupted or failed seals may leave unsealed recovery files; these
-are not represented as verified evidence. The app does not record microphone
-audio or persistent GPS tracks.
+are not represented as verified evidence. The app does not record microphone audio.
+
+## Optional mileage and GPS
+
+Tracking is off by default. Start a trip manually, choose to start when the app
+opens, or link tracking to recording. While tracking, the location foreground
+service can keep measuring distance when the display is off or another app is
+visible. Pause removes location updates. Finish trip ends tracking. Stopping
+the camera ends a trip it started and leaves a manually started trip running.
+
+Mileage-only mode uses precise fixes in memory and retains distances by local
+date, times, gap and pause counts, and user-entered trip details. When camera
+pairing is on, the app also saves time, coordinates, accuracy and available speed
+for paired recordings. These samples are stored separately from the original
+video and its evidence ledger. Trip details and paired samples are encrypted
+with AES-256-GCM before storage in SQLite, with a separate Android Keystore key.
+The database schema, random row identifiers and relationships remain visible.
+Naza Cam does not sign into, read from or send data to delivery services.
 
 ## Permissions
 
 - Camera: local camera capture and preview.
 - Foreground service / camera foreground service: active recording and completion.
-- Notifications: recording status and Stop action.
+- Optional precise and approximate location permissions support the Android
+  permission prompt. Distance tracking requires precise access.
+- The location foreground service supports trips started from the app.
+- Notifications show camera or mileage status and controls.
 - Wake lock: bounded recording work.
 
-The release does not request Internet, microphone, precise or approximate
-location, broad storage, or contacts permission.
+The release does not request Internet, microphone, background location,
+broad storage or contacts permission.
 
 ## Retention
 
@@ -47,6 +66,10 @@ is not silently reclassified as an unsigned legacy clip. Clearing application
 storage or uninstalling removes private data and may destroy the keys needed to
 decrypt recordings.
 
+Trip history is independent of the camera loop. Deleting a trip also removes
+its paired GPS samples. Deleting a video alone does not remove mileage or GPS
+records. Clearing app data or uninstalling can erase all local trip data.
+
 ## Playback and user-initiated exports
 
 For playback, normal sharing and saving, an explicitly requested MP4 copy is
@@ -55,6 +78,13 @@ only to the requested export via a temporary read-only URI. Save uses the Androi
 document picker. Playback copies are removed when playback finishes; share or
 interrupted export copies are eligible for cleanup on later media operations
 after 24 hours. A saved or shared copy is outside Naza Cam's control.
+
+Mileage PDFs and CSVs include trip details and distances. Coordinates are
+excluded from these reports. A separate clip GPS CSV includes precise coordinates.
+Reports are unencrypted portable files. Saving uses the system picker and
+sharing grants a temporary read-only file link to the chosen app, which may
+upload a copy under its own privacy terms. The app does not automatically sync.
+Temporary reports use the same export cache and cleanup policy as videos.
 
 A signed evidence ZIP contains the selected original MP4, the public verification
 key, the signed ledger, and a checkpoint. The ledger contains identifiers and

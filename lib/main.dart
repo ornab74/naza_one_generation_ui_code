@@ -15,13 +15,15 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite;
 
+part 'mileage.dart';
+
 // =============================================================================
 // CONSTANTS
 // =============================================================================
 
 abstract final class App {
   static const name = 'Naza Cam';
-  static const version = '1.2.1';
+  static const version = '1.3.0';
 
   static const nativeChannel = 'naza.cam/native';
   static const eventChannel = 'naza.cam/events';
@@ -160,7 +162,7 @@ class SerialExecutor {
 // ENUMS
 // =============================================================================
 
-enum Page { drive, cameras, library, storage, settings, diagnostics }
+enum Page { drive, mileage, cameras, library, storage, settings, diagnostics }
 
 enum CaptureMode { recordOnly, recordAndPreview, previewOnly }
 
@@ -455,7 +457,8 @@ class Settings {
   final bool adaptiveQuality;
   final bool adaptiveRetention;
 
-  final bool gps;
+  final MileagePrefs mileage;
+  bool get gps => mileage.mode == 'camera';
   final bool audio;
   final bool thermalProtection;
   final bool autoStart;
@@ -472,7 +475,7 @@ class Settings {
     this.segmentSeconds = 60,
     this.adaptiveQuality = true,
     this.adaptiveRetention = true,
-    this.gps = false,
+    this.mileage = const MileagePrefs(),
     this.audio = false,
     this.thermalProtection = true,
     this.autoStart = false,
@@ -502,7 +505,7 @@ class Settings {
       segmentSeconds: asInt(json['segmentSeconds'], 60, 30, 300),
       adaptiveQuality: json['adaptiveQuality'] != false,
       adaptiveRetention: json['adaptiveRetention'] != false,
-      gps: json['gps'] == true,
+      mileage: MileagePrefs.fromJson(json['mileage'] ?? const {}),
       audio: json['audio'] == true,
       thermalProtection: json['thermalProtection'] != false,
       autoStart: json['autoStart'] == true,
@@ -521,7 +524,7 @@ class Settings {
     'segmentSeconds': segmentSeconds,
     'adaptiveQuality': adaptiveQuality,
     'adaptiveRetention': adaptiveRetention,
-    'gps': gps,
+    'mileage': mileage.toJson(),
     'audio': audio,
     'thermalProtection': thermalProtection,
     'autoStart': autoStart,
@@ -1179,6 +1182,9 @@ class Permissions {
         permission == LocationPermission.deniedForever) {
       throw StateError('Location permission denied');
     }
+    if (await Geolocator.getLocationAccuracy() != LocationAccuracyStatus.precise) {
+      throw StateError('Enable precise location for mileage tracking.');
+    }
   }
 }
 
@@ -1211,7 +1217,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
   bool initialized = false;
   bool busy = false;
   bool audioSupported = false;
-  bool gpsSupported = false;
+  final mileage = MileageState();
 
   String? error;
   String? notice;
@@ -1303,14 +1309,8 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
 
       final capabilities = await native.initialize();
       audioSupported = capabilities['audioSupported'] == true;
-      gpsSupported = capabilities['gpsSupported'] == true;
-
-      if ((!audioSupported && settings.audio) ||
-          (!gpsSupported && settings.gps)) {
-        settings = settings.patch({
-          if (!audioSupported) 'audio': false,
-          if (!gpsSupported) 'gps': false,
-        });
+      if (!audioSupported && settings.audio) {
+        settings = settings.patch({'audio': false});
         await saveSettings();
       }
 
@@ -1329,6 +1329,12 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       );
 
       initialized = true;
+      await pollMileage();
+      mileage.timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (!busy && (mileage.running || recorder.active || page == Page.mileage)) {
+          unawaited(pollMileage());
+        }
+      });
 
       monitor = Timer.periodic(App.monitorInterval, (_) {
         if (!busy) {
@@ -1337,6 +1343,9 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       });
     });
 
+    if (initialized && settings.mileage.mode == 'launch' && !mileage.running) {
+      await startTrip();
+    }
     if (initialized && settings.autoStart && !recorder.active) {
       await start();
     }
@@ -1493,7 +1502,9 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
       'retentionHours': settings.retentionHours,
       'adaptiveRetention': settings.adaptiveRetention,
       'adaptiveQuality': settings.adaptiveQuality,
-      'gps': settings.gps,
+      'gps': settings.gps && settings.mode != CaptureMode.previewOnly,
+      'platform': settings.mileage.platform,
+      'vehicle': settings.mileage.vehicle,
       'audio': settings.audio,
       'thermalProtection': settings.thermalProtection,
       'keepAwake': settings.keepAwake,
@@ -1518,14 +1529,16 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
         await permissions.microphone();
       }
 
-      if (settings.gps) {
-        if (!gpsSupported) {
-          throw StateError('GPS recording is unavailable in this build.');
+      final config = recordingConfiguration();
+      if (config['gps'] == true) {
+        try {
+          await permissions.location();
+        } catch (e) {
+          config['gps'] = false;
+          error = 'Recording without GPS. $e';
         }
-        await permissions.location();
       }
-
-      recorder = await native.start(recordingConfiguration());
+      recorder = await native.start(config);
     });
   }
 
@@ -1669,6 +1682,7 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
     if (page == Page.library) {
       unawaited(loadRecordings());
     }
+    if (page == Page.mileage) unawaited(loadTrips());
 
     refresh();
   }
@@ -1676,6 +1690,8 @@ class DriveController extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     monitor?.cancel();
+    mileage.timer?.cancel();
+    mileage.disposed = true;
     unawaited(events?.cancel());
     unawaited(vault.close());
 
@@ -1876,6 +1892,8 @@ class Shell extends StatelessWidget {
     switch (controller.page) {
       case Page.drive:
         return DrivePage(controller: controller);
+      case Page.mileage:
+        return MileagePage(controller: controller);
       case Page.cameras:
         return CamerasPage(controller: controller);
       case Page.library:
@@ -1924,7 +1942,7 @@ class Shell extends StatelessWidget {
                 Expanded(
                   child: Row(
                     children: [
-                      if (MediaQuery.sizeOf(context).height < 560)
+                      if (MediaQuery.sizeOf(context).height < 680)
                         SizedBox(
                           width: 64,
                           child: ListView(
@@ -1935,6 +1953,7 @@ class Shell extends StatelessWidget {
                                   isSelected: page == controller.page,
                                   icon: Icon([
                                     Icons.dashboard_rounded,
+                                    Icons.route_rounded,
                                     Icons.videocam_rounded,
                                     Icons.video_library_rounded,
                                     Icons.storage_rounded,
@@ -1956,6 +1975,10 @@ class Shell extends StatelessWidget {
                           NavigationRailDestination(
                             icon: Icon(Icons.dashboard_rounded),
                             label: Text('Drive'),
+                          ),
+                          NavigationRailDestination(
+                            icon: Icon(Icons.route_rounded),
+                            label: Text('Mileage'),
                           ),
                           NavigationRailDestination(
                             icon: Icon(Icons.videocam_rounded),
@@ -2057,9 +2080,19 @@ class DrivePage extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        const Text(
-          'Drive',
-          style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800),
+        Row(
+          children: [
+            const Text('Drive', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+            const Spacer(),
+            Flexible(
+              flex: 6,
+              child: TextButton.icon(
+                onPressed: () => controller.navigate(Page.mileage),
+                icon: const Icon(Icons.route_rounded),
+                label: Text(controller.mileage.driveLabel),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 14),
         Container(
@@ -2698,6 +2731,9 @@ class LibraryPage extends StatelessWidget {
                               case 'verify':
                                 controller.verifyEvidence(recording);
                                 break;
+                              case 'gps':
+                                controller.saveGps(recording);
+                                break;
                               case 'decode':
                                 controller.verify(recording);
                                 break;
@@ -2712,6 +2748,7 @@ class LibraryPage extends StatelessWidget {
                             PopupMenuItem(value: 'play', enabled: ready, child: const Text('Play')),
                             PopupMenuItem(value: 'share', enabled: ready, child: const Text('Share MP4')),
                             PopupMenuItem(value: 'save', enabled: ready, child: const Text('Save MP4 to Files / USB')),
+                            PopupMenuItem(value: 'gps', enabled: ready && recording.sessionId.isNotEmpty, child: const Text('Save paired GPS CSV')),
                             PopupMenuItem(value: 'shareEvidence', enabled: ready && recording.sealed, child: const Text('Share signed evidence ZIP')),
                             PopupMenuItem(value: 'saveEvidence', enabled: ready && recording.sealed, child: const Text('Save signed evidence ZIP')),
                             PopupMenuItem(value: 'verify', enabled: ready, child: const Text('Verify SHA-256 and evidence chain')),
@@ -2970,20 +3007,12 @@ class SettingsPage extends StatelessWidget {
                         }
                       },
               ),
-              SwitchListTile(
-                title: const Text('GPS telemetry'),
-                subtitle: Text(
-                  controller.gpsSupported
-                      ? 'Store local GPS telemetry with recordings.'
-                      : 'Unavailable until the native GPS recorder is implemented.',
-                ),
-                value: controller.gpsSupported && s.gps,
-                onChanged:
-                    controller.recorder.active || !controller.gpsSupported
-                    ? null
-                    : (value) {
-                        controller.updateSettings({'gps': value});
-                      },
+              ListTile(
+                leading: const Icon(Icons.route_rounded),
+                title: const Text('GPS mileage'),
+                subtitle: Text(mileageModes[s.mileage.mode]!),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => controller.navigate(Page.mileage),
               ),
               SwitchListTile(
                 title: const Text('Record audio'),

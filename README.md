@@ -20,7 +20,7 @@ Android automotive dashcam and backup-camera monitor.
 - AES-256-GCM
 - Android Keystore
 - SQLite
-- GPS and microphone recording currently disabled
+- Optional on-device GPS mileage and clip telemetry
 - thermal / RAM / disk monitoring
 - no network camera support
 
@@ -59,12 +59,38 @@ Network cameras are intentionally unsupported.
 - Android Keystore AES-GCM encrypted recording index
 - bounded loop-storage accounting with protected incidents
 - foreground camera service with a notification Stop action
-- no release INTERNET, microphone, or location permission
+- no release INTERNET, microphone or background location permission
 - repository privacy policy matching the release permission model
 - FFmpegKit Minimal used only for offline verification
 
-Audio and persistent GPS recording remain disabled until their native muxing and
-encrypted sidecar implementations are complete.
+Microphone recording remains disabled.
+
+## Mileage and GPS in 1.3
+
+Open Mileage, set a driver, vehicle, platform and tax-year start month under
+Trip settings, then tap Start trip. Manual is the default. The other modes
+start tracking when the app opens or pair it with dashcam recording.
+Grant precise location while using the app. Pause and resume from Mileage
+or the trip notification. Finish trip stops tracking. A paired trip ends with
+recording. A trip already started by hand remains independent.
+
+Tap a date and review a trip to set business or personal use, destination,
+purpose and optional odometer readings. New trips start in Review. Today,
+running, tax-year and lifetime totals include the live trip. Reports cover
+finished trips. The tax year starts January 1 by default. Overnight mileage is
+split by the local day of each GPS distance update. Check flagged gaps against
+your records and keep separate total vehicle odometer readings for the year.
+
+Save PDF or CSV for the selected year. Share CSV or Share all years CSV opens
+the same Android share sheet used for videos. Choose a trusted cloud destination
+and check that the upload completes. CSV is a portable record of mileage and
+trip details. It excludes GPS coordinates, footage and encryption keys.
+Paired clip GPS data can be saved separately from the video menu. Exported
+files are unencrypted. Trip deletion removes associated GPS samples.
+
+Distance uses device GPS without a network service. A pause or a signal gap
+over 30 seconds breaks the distance calculation until a fresh position arrives.
+Interrupted trips retain the last encrypted checkpoint and require review.
 
 ## Naza Cam 1.2 evidence and concurrent capture
 
