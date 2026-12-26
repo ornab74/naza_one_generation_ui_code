@@ -1,4 +1,5 @@
 name: Naza Cam Android
+# Release trigger: lint-clean Camera2 permission guard, version 1.0.3+4.
 
 on:
   pull_request:
