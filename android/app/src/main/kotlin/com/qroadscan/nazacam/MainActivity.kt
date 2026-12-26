@@ -2451,7 +2451,15 @@ private class DualCapture(
                 val configs = pipes.associate {
                     it.spec.id to checkNotNull(it.sessionConfig)
                 }.toMutableMap()
-                if (!manager.isConcurrentSessionConfigurationSupported(configs)) {
+                if (app.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    error("Camera permission was revoked. Grant access and try again.")
+                }
+                val supported = try {
+                    manager.isConcurrentSessionConfigurationSupported(configs)
+                } catch (_: SecurityException) {
+                    error("Android denied camera access while checking the pair. Check camera permission.")
+                }
+                if (!supported) {
                     throw DualSetupException("Android rejected both camera streams. Try Record only.")
                 }
             }
